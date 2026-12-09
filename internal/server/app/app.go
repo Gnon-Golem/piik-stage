@@ -152,7 +152,9 @@ func New(options Options) (*Server, error) {
 	if options.Assets != nil {
 		server.frontend = staticHandler(options.Assets, http.HandlerFunc(notFoundJSON))
 	}
+	server.siteAccess.stage = server.config.DelegatedSharing
 	server.signalOptions = signal.Options{
+		DelegatedSharing:          server.config.DelegatedSharing,
 		Store:                     store,
 		EndpointMediaCopyCapacity: configuration.EndpointMediaCopyCapacity,
 		SfuOnly:                   configuration.SFU != nil && configuration.SFU.Only,

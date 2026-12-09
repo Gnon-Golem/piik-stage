@@ -296,6 +296,13 @@ func DecodeClientMessage(data []byte) (ClientMessage, error) {
 		return decodeSetDisplayName(data)
 	case "set-sharing-paused":
 		return decodeSetSharingPaused(data)
+	case "assign-presenter":
+		var m AssignPresenterMessage
+		_, err := decodeObject(data, &m)
+		if err != nil || !ValidOpaqueID(m.PeerID) {
+			return nil, errors.New("invalid presenter")
+		}
+		return m, nil
 	case "stop-sharing":
 		return decodeStopSharing(data)
 	case "start-sharing":

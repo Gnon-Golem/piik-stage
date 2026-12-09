@@ -67,6 +67,7 @@ type SfuFallback struct {
 
 // Options supplies room authority, runtime capabilities and signaling limits.
 type Options struct {
+	DelegatedSharing          bool
 	Store                     *room.Store
 	EndpointMediaCopyCapacity int
 	// SfuFallback is nil when embedded SFU media is disabled.
@@ -147,6 +148,8 @@ type graceTimer struct {
 
 // Server owns room signaling and serializes its effects.
 type Server struct {
+	presentations map[string]*pictureRoom
+	pictureRooms  map[string]*pictureRoom
 	// ponytail: global lock, per-room locks if throughput matters
 	mu sync.Mutex
 
@@ -287,6 +290,10 @@ func New(options Options) (*Server, error) {
 	s.mu.Lock()
 	s.armHeartbeat()
 	s.mu.Unlock()
+	if options.DelegatedSharing {
+		s.presentations = make(map[string]*pictureRoom)
+		s.pictureRooms = make(map[string]*pictureRoom)
+	}
 	return s, nil
 }
 
@@ -782,6 +789,13 @@ func displayNameString(name *protocol.DisplayName) *string {
 // section. Password checks run in a goroutine so the reader can keep reading
 // while the KDF runs.
 func (s *Server) authenticate(sess *session, request authRequest) {
+	picture := s.pictureRooms[request.roomID]
+	if picture != nil && !s.joinPicture(sess, &request, picture) || s.presentations != nil && picture == nil && request.role == protocol.RoleHost && !request.roomOnly {
+		s.sendError(sess, "FORBIDDEN", "Invalid picture authority")
+		sess.close(websocket.StatusPolicyViolation, "Invalid picture authority")
+		s.finishAuthenticating(sess)
+		return
+	}
 	// Reject the conflicting preference before acquiring room or media authority,
 	// including reconnects from older pages. Never turn peer-only into SFU consent.
 	if request.role == protocol.RoleHost && !request.roomOnly && s.router.sfuOnly && request.routePolicy.PeerOnly {
@@ -790,13 +804,13 @@ func (s *Server) authenticate(sess *session, request authRequest) {
 		s.finishAuthenticating(sess)
 		return
 	}
-	if request.role == protocol.RoleHost && !sess.siteAccessAuthenticated {
+	if request.role == protocol.RoleHost && picture == nil && !sess.siteAccessAuthenticated {
 		s.sendError(sess, "AUTH_REQUIRED", "Site access is required")
 		sess.close(websocket.StatusCode(protocol.SignalCloseAuthenticationFailed), "Authentication failed")
 		s.finishAuthenticating(sess)
 		return
 	}
-	if request.role == protocol.RoleViewer && !sess.siteAccessAuthenticated {
+	if request.role == protocol.RoleViewer && picture == nil && !sess.siteAccessAuthenticated {
 		mayEnter := false
 		if request.viewerGrant != "" {
 			allowed, err := s.store.ViewerGrantMayEnter(request.roomID, request.viewerGrant)
@@ -1027,6 +1041,7 @@ func (s *Server) completeAuthentication(sess *session, request authRequest, part
 	}
 	if participant.ReplacedSessionID != "" {
 		if replaced := s.sessionsByID[participant.ReplacedSessionID]; replaced != nil && replaced != sess {
+			s.retireMemberPicture(replaced)
 			replaced.close(websocket.StatusCode(protocol.SignalCloseSessionReplaced), "Session replaced")
 		}
 		if participant.Role == protocol.RoleViewer {
@@ -1054,6 +1069,15 @@ func (s *Server) completeAuthentication(sess *session, request authRequest, part
 	}
 
 	s.sendViewerPresence(roomID)
+	if s.presentations != nil && sess.pictureParent == nil {
+		if participant.Role == protocol.RoleHost && s.presentations[roomID] == nil {
+			if err := s.appointPresenter(roomID, participant.PeerID); err != nil {
+				s.sendError(sess, "SERVER_ERROR", "Picture room unavailable")
+			}
+		} else {
+			s.sendPresentation(sess)
+		}
+	}
 
 	if participant.Role == protocol.RoleHost && mediaActive {
 		for _, viewer := range connectedViewers {
@@ -1237,6 +1261,35 @@ func routeParticipant(sess *session, authenticated *authenticatedSession) authen
 }
 
 func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authenticatedSession, message protocol.ClientMessage) {
+	if s.presentations != nil {
+		switch cmd := message.(type) {
+		case protocol.AssignPresenterMessage:
+			if authenticated.role != protocol.RoleHost || sess.pictureParent != nil {
+				s.sendError(sess, "FORBIDDEN", "Only the room owner can appoint a presenter")
+				return
+			}
+			member, ok := s.connectedPeer(authenticated.roomID, cmd.PeerID)
+			target := s.sessionsByID[member.SessionID]
+			if !ok || target == nil || !target.open() {
+				s.sendError(sess, "FORBIDDEN", "Member has left")
+				return
+			}
+			if err := s.appointPresenter(authenticated.roomID, cmd.PeerID); err != nil {
+				s.sendError(sess, "SERVER_ERROR", "Picture room unavailable")
+			}
+			return
+		case protocol.StartSharingMessage:
+			if sess.pictureParent == nil {
+				s.sendError(sess, "FORBIDDEN", "Use current picture session")
+				return
+			}
+		case protocol.AbandonRoomMessage:
+			if sess.pictureParent != nil {
+				s.sendError(sess, "FORBIDDEN", "Room management belongs to the owner")
+				return
+			}
+		}
+	}
 	switch m := message.(type) {
 	case protocol.SetRelayVolunteerMessage:
 		s.setRelayVolunteer(sess, authenticated, m)

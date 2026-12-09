@@ -199,7 +199,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .lr-language-menu button:is(:hover, :focus-visible) { background: var(--control-hover); transform: translateY(-1px); }
 .lr-language-menu button:focus-visible { outline-offset: -3px; }
 .lr-language-menu button:active { transform: var(--control-press-transform); transition-duration: 80ms; }
-.lr-language-menu button[aria-checked="true"] { background: var(--control-selected); color: var(--control-selected-ink); box-shadow: inset 0 0 0 2px var(--action); }
+.lr-language-menu button:is([aria-checked="true"], [aria-pressed="true"]) { background: var(--control-selected); color: var(--control-selected-ink); box-shadow: inset 0 0 0 2px var(--action); }
 .lr-language-mark {
   display: grid;
   place-items: center;
@@ -2212,3 +2212,9 @@ svg[data-comic-motion="still"] .lr-person-eyes > ellipse {
 }
 
 /* append-sink: workflow agents append new rules ABOVE this line. */
+
+.presenter-stage { width: 100%; }
+.presenter-entry { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 1rem; padding: .7rem; }
+.lr-presenter-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 12ch; }
+.presenter-picture .lr-app, .presenter-picture .lr-room { min-height: 0; margin: 0; padding: 0; width: 100%; }
+.presenter-stage > p { text-align: center; }

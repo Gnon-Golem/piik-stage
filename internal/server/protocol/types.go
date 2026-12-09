@@ -194,6 +194,7 @@ type RuntimeCapabilities struct {
 	RoomVoiceBitrate           bool     `json:"roomVoiceBitrate,omitempty"`
 	RelayVolunteer             bool     `json:"relayVolunteer,omitempty"`
 	RoomRelayCapacity          bool     `json:"roomRelayCapacity,omitempty"`
+	DelegatedSharing           bool     `json:"delegatedSharing,omitempty"`
 	HostRoomSession            bool     `json:"hostRoomSession,omitempty"`
 	RemoteInput                bool     `json:"remoteInput,omitempty"`
 	ViewerRouteSelection       bool     `json:"viewerRouteSelection,omitempty"`
@@ -212,13 +213,13 @@ func (v *RuntimeCapabilities) UnmarshalJSON(data []byte) error {
 	if present == nil {
 		return errors.New("runtime capabilities must be an object")
 	}
-	if err := present.optional("sfu", "sfuOnly", "roomInteractions", "roomVoice", "roomVoiceListeningPresence", "roomVoiceBitrate", "relayVolunteer", "roomRelayCapacity", "hostRoomSession", "natPrediction", "remoteInput", "viewerRouteSelection", "audioPresence", "coPlayPresence", "roomReactionIds"); err != nil {
+	if err := present.optional("sfu", "sfuOnly", "roomInteractions", "roomVoice", "roomVoiceListeningPresence", "roomVoiceBitrate", "relayVolunteer", "roomRelayCapacity", "delegatedSharing", "hostRoomSession", "natPrediction", "remoteInput", "viewerRouteSelection", "audioPresence", "coPlayPresence", "roomReactionIds"); err != nil {
 
 		return err
 	}
 	for key, target := range map[string]*bool{
 		"sfu": &v.Sfu, "sfuOnly": &v.SfuOnly, "natPrediction": &v.NatPrediction,
-		"roomInteractions": &v.RoomInteractions, "hostRoomSession": &v.HostRoomSession,
+		"roomInteractions": &v.RoomInteractions, "delegatedSharing": &v.DelegatedSharing, "hostRoomSession": &v.HostRoomSession,
 		"roomVoice":                  &v.RoomVoice,
 		"roomVoiceListeningPresence": &v.RoomVoiceListeningPresence,
 		"roomVoiceBitrate":           &v.RoomVoiceBitrate,

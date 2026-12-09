@@ -16,14 +16,16 @@ export function useDocumentTitle(
   parts: Array<string | null | undefined>,
   variations: readonly string[],
   context: string,
+  active = true,
 ): string {
   const decoration = useRotatingText(variations, context, { rotate: false });
   const title = composeDocumentTitle(...parts, decoration);
   useEffect(() => {
+    if (!active) return;
     document.title = title;
     return () => {
       document.title = BRAND_TITLE;
     };
-  }, [title]);
+  }, [title, active]);
   return title;
 }

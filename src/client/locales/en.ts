@@ -837,6 +837,7 @@ export const en: Record<CopyKey, string> = {
   "viewer.hint.generic": "Reload this page to try again in a moment.",
 
   "mode.language": "Interface language",
+  "room.presenter": "Presenter",
   "mode.more": "Language and display",
   "header.more": "More options",
   "mode.vis": "Visual only",

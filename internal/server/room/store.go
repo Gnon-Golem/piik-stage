@@ -70,6 +70,7 @@ type participant struct {
 // members: callers hold the pointer only to compare identity across the
 // unlocked password derivation.
 type Room struct {
+	transient                     bool
 	roomID                        string
 	hostTokenDigest               []byte
 	viewerGrantDigest             []byte
@@ -319,6 +320,16 @@ func (s *Store) CreateRoom(
 	derived error,
 	preferredRoomID string,
 ) (CreatedRoom, error) {
+	return s.createRoom(policy, material, derived, preferredRoomID, false)
+}
+
+// CreatePictureRoom allocates a live routing namespace. Only the parent room
+// can be resumed after the process exits.
+func (s *Store) CreatePictureRoom() (CreatedRoom, error) {
+	return s.createRoom(protocol.CodeEntryPrivate, nil, nil, "", true)
+}
+
+func (s *Store) createRoom(policy protocol.CodeEntryPolicy, material []byte, derived error, preferredRoomID string, transient bool) (CreatedRoom, error) {
 	// Derivation failures precede admission checks; gate outcomes are resolved below.
 	if derived != nil && !isGateOutcome(derived) {
 		return CreatedRoom{}, derived
@@ -340,13 +351,14 @@ func (s *Store) CreateRoom(
 		return CreatedRoom{}, err
 	}
 	room, created, err := s.newRoom(roomID, policy, material)
-	if err == nil {
+	if err == nil && !transient {
 		err = s.writeDatabase(func() error { return s.database.InsertRoom(storedRoomAuthority(room)) })
 	}
 	if err != nil {
 		s.releaseRoomCode(roomID)
 		return CreatedRoom{}, err
 	}
+	room.transient = transient
 	s.rooms.Set(roomID, room)
 	return created, nil
 }
@@ -790,18 +802,19 @@ func (s *Store) abandonRooms(roomIDs []string) ([]ClosedRoom, error) {
 	var closed []ClosedRoom
 	for _, roomID := range roomIDs {
 		if room, ok := s.rooms.Get(roomID); ok {
-			authorities = append(authorities, StoredRoomAuthority{RoomID: roomID, HostTokenDigest: room.hostTokenDigest})
+			if !room.transient {
+				authorities = append(authorities, StoredRoomAuthority{RoomID: roomID, HostTokenDigest: room.hostTokenDigest})
+			}
 			closed = append(closed, ClosedRoom{RoomID: roomID, SessionIDs: connectedSessionIDs(room)})
 		}
 	}
 	if len(closed) == 0 {
 		return nil, nil
 	}
-	err := s.writeDatabase(func() error {
-		return s.database.deleteRooms(authorities)
-	})
-	if err != nil {
-		return nil, err
+	if len(authorities) > 0 {
+		if err := s.writeDatabase(func() error { return s.database.deleteRooms(authorities) }); err != nil {
+			return nil, err
+		}
 	}
 	for _, room := range closed {
 		s.rooms.Delete(room.RoomID)

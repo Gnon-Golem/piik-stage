@@ -22,6 +22,8 @@ import {
   type CodeEntryPolicy,
   type RoutePolicy,
 } from "../../shared/protocol";
+import { PresenterControl } from "../components/living/PresenterControl";
+import { PresenterStage, type PresenterState } from "./PresenterStage";
 import { AppHeader, LedStrip } from "../components/living/Header";
 import { WelcomeLine } from "../components/living/WelcomeLine";
 import type { CouchEntry } from "../components/living/Couch";
@@ -346,6 +348,8 @@ function hostTerminationKey(reason: SignalingTerminationReason): CopyKey {
 }
 
 interface HostPageProps {
+  delegatedSharing?: boolean;
+  pictureRoom?: HostRoomState;
   roomInteractionsAvailable?: boolean;
   roomReactionIds?: readonly string[];
   hostRoomSessionAvailable?: boolean;
@@ -370,6 +374,8 @@ type ShareSourceSelection =
     };
 
 export function HostPage({
+  delegatedSharing = false,
+  pictureRoom,
   roomInteractionsAvailable = false,
   roomReactionIds,
   hostRoomSessionAvailable = false,
@@ -379,6 +385,7 @@ export function HostPage({
   launchedByClient = false,
   onAuthorizationRequired,
 }: HostPageProps = {}) {
+  const [presenter, setPresenter] = useState<PresenterState | null>(null);
   const copy = useCopy();
   const { lang, vis, t, titleFrames } = copy;
   const [qualitySettings, setQualitySettings] = useState<QualitySettings>(
@@ -464,10 +471,11 @@ export function HostPage({
     target?.focus({ preventScroll: true });
   }, [sourcePickerOpen, phase]);
   const [details, setDetails] = useState<CaptureDetails | null>(null);
-  const [room, setRoom] = useState<HostRoomState | null>(null);
+  const [room, setRoom] = useState<HostRoomState | null>(pictureRoom ?? null);
   const roomRef = useRef(room);
   const roomInitializationRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
+    if (pictureRoom) return;
     let mounted = true;
     roomInitializationRef.current = readHostRoom().then((stored) => {
       if (!mounted || roomRef.current !== null) return;
@@ -1027,7 +1035,7 @@ export function HostPage({
     if (expected && !isCurrentRoomAuthority(expected)) {
       return false;
     }
-    clearHostRoom(keepResumeHint);
+    if (!pictureRoom) clearHostRoom(keepResumeHint);
     roomRef.current = null;
     setRoom(null);
     setCopiedRoomLink(null);
@@ -2794,6 +2802,7 @@ export function HostPage({
         onStatus: (status) => {
           if (signalRef.current === signal && isCurrentRoomAuthority(activeRoom)) {
             setSignalStatus(status);
+            if (status !== "connected") setPresenter(null);
             if (status === "connected") {
               setNoticeValue(current => current?.kind === "key" && current.key === "host.pause.signalRecovering" ? null : current);
             }
@@ -2811,6 +2820,7 @@ export function HostPage({
         },
         onMessage: (message) => {
           if (signalRef.current !== signal || !isCurrentRoomAuthority(activeRoom)) return;
+          if (message.type === "presenter-state") { setPresenter(message); return; }
           if (message.type === "relay-volunteer") {
             if (message.roomCapacity === undefined) return;
             ordinaryRelayCapacityRef.current = message.roomCapacity;
@@ -2838,7 +2848,7 @@ export function HostPage({
             !authenticated &&
             message.type === "error" &&
             message.code === "INVALID_TOKEN" &&
-            allowReplacement
+            allowReplacement && !pictureRoom
           ) {
             if (!localShareActive || !signal.wantsHostPublication(currentShareGeneration!)) {
               signalRef.current = null;
@@ -2890,7 +2900,7 @@ export function HostPage({
               codeEntryPolicy: message.codeEntryPolicy,
               roomPassword: message.viewerPasswordEnabled ? creationProfileRef.current.roomPassword : null,
             };
-            saveCreationProfile(profile);
+            if (!pictureRoom) saveCreationProfile(profile);
             creationProfileRef.current = profile;
             setCreationProfile(profile);
             setViewerPasswordEnabled(message.viewerPasswordEnabled);
@@ -2900,11 +2910,11 @@ export function HostPage({
             peersRef.current.forEach((peer) =>
               peer.updateIceConfig(message.iceConfig),
             );
-            void writeHostRoom(
+            if (!pictureRoom) void writeHostRoom(
               activeRoom,
               () => signalRef.current === signal && isCurrentRoomAuthority(activeRoom),
             );
-            writePreferredRoom(activeRoom.roomId);
+            if (!pictureRoom) writePreferredRoom(activeRoom.roomId);
           }
           if (
             message.type === "sharing-started" &&
@@ -2958,8 +2968,8 @@ export function HostPage({
         setHostRelaySupported(hostRelayAvailableRef.current);
         updateHostRelayCapacity();
       }
-      if (signalRef.current === signal && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions(capabilities.roomReactionIds));
-      if (signalRef.current === signal && capabilities.roomVoice) setRoomVoiceSession(signal.enableRoomVoice({ listeningPresence: capabilities.roomVoiceListeningPresence, bitrate: capabilities.roomVoiceBitrate }));
+      if (!pictureRoom && signalRef.current === signal && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions(capabilities.roomReactionIds));
+      if (!pictureRoom && signalRef.current === signal && capabilities.roomVoice) setRoomVoiceSession(signal.enableRoomVoice({ listeningPresence: capabilities.roomVoiceListeningPresence, bitrate: capabilities.roomVoiceBitrate }));
       if (signalRef.current === signal && capabilities.remoteInput) signal.enableRemoteInput();
       if (signalRef.current === signal && capabilities.coPlayPresence) signal.enableCoPlayPresence();
       if (signalRef.current === signal && capabilities.audioPresence) signal.enableAudioPresence();
@@ -3113,6 +3123,7 @@ export function HostPage({
       await roomInitializationRef.current;
       if (!isCurrentShare(generation, shareGeneration)) return;
       createdRoom = roomRef.current;
+      if (!createdRoom && pictureRoom) throw new Error("Presentation ended");
       if (!createdRoom) {
         const response = await createRoom(
           creationProfileRef.current.codeEntryPolicy,
@@ -4010,7 +4021,7 @@ export function HostPage({
   // operation results may coexist with it; wording is not a status identity.
   const titleContent = titleFrames(hostStatus.titleFrameKey);
   useDocumentTitle([room?.roomId, titleContent.label, hostStatus.titleMarker], titleContent.variations,
-    `${lang}:${vis}:${hostStatus.titleFrameKey}:${room?.roomId ?? ""}`);
+    `${lang}:${vis}:${hostStatus.titleFrameKey}:${room?.roomId ?? ""}`, !pictureRoom);
   const audioBitrateCeiling = Math.min(MAX_AUDIO_SEND_BITRATE, nativeActive
     ? nativeConnection.current?.health.nativeMedia.maxAudioBitrate ?? MAX_AUDIO_SEND_BITRATE
     : MAX_AUDIO_SEND_BITRATE);
@@ -4027,7 +4038,9 @@ export function HostPage({
 
   return (
     <div className="lr-app">
-      <AppHeader
+      {!pictureRoom && <AppHeader
+        roomControl={delegatedSharing && room && <PresenterControl state={presenter} members={participantPresence}
+              assign={peerId => signalRef.current?.send({ type: "assign-presenter", peerId })} />}
         atHome
         onAppConnected={() => {
           if (nativeSourceRequestRef.current) void openCaptureSourcePicker();
@@ -4039,13 +4052,22 @@ export function HostPage({
             comic={hostStatus.connection.comic}
           />
         }
-      />
+      />}
 
       <main className={`lr-room${theaterMode ? " is-theater" : ""}`}>
         <h1 className="visually-hidden">
           {t("host.title", { name: hostPresence?.displayName ?? displayName })}
         </h1>
         <div className="lr-scene">
+          {delegatedSharing ? (room ? (
+            <PresenterStage state={presenter}
+              launchedByClient={launchedByClient} sfu={sfuAvailable} sfuOnly={sfuOnly} />
+          ) : (
+            <div className="presenter-entry">
+              <button className="lr-btn" onClick={() => void createIdleRoom()} disabled={roomMutating}>创建房间</button>
+              <a className="lr-btn" href="/join">加入房间</a>
+            </div>
+          )) : <>
           <StageTv
             live={phase === "live"}
             hasEntry={
@@ -4140,7 +4162,7 @@ export function HostPage({
                       <span className="lr-tv-msg">{t("host.start")}</span>
                     )}
                   </span>
-                  <span className="lr-entry-action">
+                  {!pictureRoom && <span className="lr-entry-action">
                     <Tooltip kind={joiningRoom ? "hint-collapse" : "hint-join-go"} text={vis ? undefined : t(joiningRoom ? "host.join.hide" : "host.join")} align="end">
                       <button
                         type="button"
@@ -4156,7 +4178,7 @@ export function HostPage({
                     {vis ? null : (
                       <span className="lr-tv-msg">{t("host.join")}</span>
                     )}
-                  </span>
+                  </span>}
                 </div>
                 {joiningRoom ? (
                   <form
@@ -4433,7 +4455,8 @@ export function HostPage({
               </div>
             }
           />
-          <RoomInteractions session={room ? interactionSession : null}
+          </>}
+          {!pictureRoom && <RoomInteractions session={room ? interactionSession : null}
             voiceState={roomVoice}
             voice={room && roomVoiceSession ? {
               content: onSelect => <RoomVoicePanel session={roomVoiceSession} onSelectParticipant={onSelect}
@@ -4469,10 +4492,10 @@ export function HostPage({
             onSelect={(key) =>
               setSelectedPawn((current) => (current === key ? null : key))
             }
-          />
+          />}
         </div>
 
-        <div className="lr-deck">
+        {!pictureRoom && <div className="lr-deck">
           <div className="lr-row lr-host-summary-row">
             <div className="lr-row-group lr-host-room-slot">
               <FieldCap k="common.roomCode" />
@@ -4856,7 +4879,7 @@ export function HostPage({
               />
             </Row>
           ) : null}
-        </div>
+        </div>}
       </main>
     </div>
   );

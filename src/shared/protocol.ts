@@ -240,6 +240,7 @@ export const runtimeCapabilitiesSchema = z.object({
   relayVolunteer: z.boolean().default(false),
   roomRelayCapacity: z.boolean().optional(),
   roomReactionIds: z.array(z.string().max(32).regex(/^[a-z][a-z0-9-]*$/)).max(64).optional(),
+  delegatedSharing: z.boolean().optional(),
   hostRoomSession: z.boolean().default(false),
   remoteInput: z.boolean().default(false),
   viewerRouteSelection: z.boolean().default(false),
@@ -1059,6 +1060,7 @@ export const clientMessageSchema = z.union([
       routePolicy: routePolicySchema,
     })
     .strict(),
+  z.object({ type: z.literal("assign-presenter"), peerId: opaqueIdSchema }).strict(),
   z.object({ type: z.literal("abandon-room") }).strict(),
 ]);
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
@@ -1305,6 +1307,11 @@ export const serverMessageSchema = z.union([
       viewerAuthorizationGeneration: opaqueIdSchema,
     })
     .strict(),
+  z.object({
+    type: z.literal("presenter-state"),
+    peerId: opaqueIdSchema.optional(), roomId: roomCodeSchema.optional(),
+    role: z.enum(["host", "viewer"]).optional(), ticket: z.string().optional(),
+  }).strict(),
   z.object({ type: z.literal("sharing-stopped") }).strict(),
   z
     .object({

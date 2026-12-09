@@ -11,7 +11,7 @@ func (s *Store) ExpireEmptyRooms(beforeMs int64) ([]ClosedRoom, error) {
 func (s *Store) EmptyRoomIDs(beforeMs int64) []string {
 	var ids []string
 	for id, room := range s.rooms.All() {
-		if room.emptySinceMs <= beforeMs && !roomOccupied(room) {
+		if !room.transient && room.emptySinceMs <= beforeMs && !roomOccupied(room) {
 			ids = append(ids, id)
 		}
 	}

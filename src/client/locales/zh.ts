@@ -837,6 +837,7 @@ export const zh = {
   "viewer.hint.generic": "请稍后刷新页面重试。",
 
   "mode.language": "界面语言",
+  "room.presenter": "共享者",
   "mode.more": "语言与显示",
   "header.more": "更多选项",
   "mode.vis": "纯视觉",

@@ -294,3 +294,20 @@ The Host Browser may persist its creation preferences, including policy and an
 optional room password. Raw Viewer grants never enter `localStorage`, cookies,
 queries, server logs, or SQLite. Credentials, passwords, and invitation URLs are
 never committed to the repository.
+
+### Delegated window sharing in the test site
+
+With `PIIK_DELEGATED_SHARING=true`, the owner appoints one connected member
+from the room header. The app keeps each member’s chat and voice session in
+the original room. Each appointment creates a private, process-local media
+room. Its publisher chooses a source and owns the native input grants. Changing
+the appointment retires that media room and its grants. Its per-session tickets
+cannot manage the social room. If the presenter leaves, the owner can appoint
+another member. The stable invitation always belongs to the social room.
+
+A second instance needs its own origin, HTTP listener, SFU UDP port and room
+database. Set `STUN_EXTERNAL_ONLY=true` to advertise an existing STUN service
+without starting another listener. Build the frontend and matching Go server
+from the same checkout. For a frontend-only update, the test site's reverse
+proxy can serve the new entry document and hashed assets while keeping the
+running server available to existing clients.

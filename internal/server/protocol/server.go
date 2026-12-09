@@ -301,6 +301,10 @@ func DecodeServerMessage(data []byte) (ServerMessage, error) {
 		return decodePauseSharingSource(data)
 	case "viewer-quality-evidence":
 		return decodeServerViewerQualityEvidence(data)
+	case "presenter-state":
+		var m PresenterStateMessage
+		_, err := decodeObject(data, &m)
+		return m, err
 	case "host-status":
 		return decodeHostStatus(data)
 	case "viewer-presence":

@@ -71,6 +71,8 @@ import { useDocumentTitle } from "../ui/document-title";
 import { deriveViewerStatus, deriveParticipantStatus } from "../ui/media-status";
 import { clearViewerGrant, getStableClientId } from "../lib/session";
 import { createOpaqueId } from "../lib/opaque-id";
+import { PresenterControl } from "../components/living/PresenterControl";
+import { PresenterStage, type PresenterState } from "./PresenterStage";
 import { SignalingClient } from "../lib/signaling";
 import { readRoomPreferences, saveRoomPreferences } from "../lib/room-preferences";
 import { labelParticipantSnapshot } from "../lib/viewer-presence";
@@ -139,6 +141,7 @@ import { NativeSenderPeer } from "../native/native-sender-peer";
 import { nativeRelayCapacity } from "../native/wire";
 
 interface ViewerPageProps {
+  pictureOnly?: boolean;
   roomId: string;
   viewerGrant?: string;
   invalidGrant?: boolean;
@@ -172,12 +175,15 @@ function readStickPositions() {
 }
 
 export function ViewerPage({
+  pictureOnly = false,
   roomId,
   viewerGrant,
   invalidGrant = false,
   launchedByClient = false,
 }: ViewerPageProps) {
   const { lang, t, vis, titleFrames } = useCopy();
+  const [presenter, setPresenter] = useState<PresenterState | null>(null);
+  const [delegatedSharing, setDelegatedSharing] = useState(false);
   const clientActivationRef = useRef(launchedByClient);
   clientActivationRef.current = launchedByClient;
   const viewerClientId = useMemo(
@@ -354,7 +360,7 @@ export function ViewerPage({
       viewerStatus.titleMarker,
     ],
     titleContent.variations,
-    `${lang}:${vis}:${viewerStatus.titleFrameKey}:${roomId}`,
+    `${lang}:${vis}:${viewerStatus.titleFrameKey}:${roomId}`, !pictureOnly,
   );
   const peerConnectionIdentity = peerRef.current?.getConnectionIdentity() ?? null;
   const reconnectRoute = viewerReconnectRoute(
@@ -631,7 +637,7 @@ export function ViewerPage({
       {
         onStatus: (status) => {
           if (active) {
-            if (status !== "connected") setCoPlayParticipants([]);
+            if (status !== "connected") { setCoPlayParticipants([]); setPresenter(null); }
             dispatchPresentation({ type: "signal", signal: status });
           }
         },
@@ -650,6 +656,7 @@ export function ViewerPage({
           if (!active) {
             return;
           }
+          if (message.type === "presenter-state") { setDelegatedSharing(true); setPresenter(message); return; }
           void handleMessage(message, messageAuthority.tokenFor(message));
         },
       },
@@ -695,8 +702,8 @@ export function ViewerPage({
     void getRuntimeCapabilities().then(capabilities => {
       if (active && capabilities.audioPresence) signal.enableAudioPresence();
       if (active && capabilities.coPlayPresence) signal.enableCoPlayPresence();
-      if (active && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions(capabilities.roomReactionIds));
-      if (active && capabilities.roomVoice) setRoomVoiceSession(signal.enableRoomVoice({ listeningPresence: capabilities.roomVoiceListeningPresence, bitrate: capabilities.roomVoiceBitrate }));
+      if (!pictureOnly && active && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions(capabilities.roomReactionIds));
+      if (!pictureOnly && active && capabilities.roomVoice) setRoomVoiceSession(signal.enableRoomVoice({ listeningPresence: capabilities.roomVoiceListeningPresence, bitrate: capabilities.roomVoiceBitrate }));
       if (active) {
         relaySettingsAvailable = capabilities.roomRelayCapacity === true && !capabilities.sfuOnly;
         setRelayCapacityCustomizable(relaySettingsAvailable);
@@ -2298,7 +2305,8 @@ export function ViewerPage({
 
   return (
     <div className="lr-app">
-      <AppHeader
+      {!pictureOnly && <AppHeader
+        roomControl={delegatedSharing && <PresenterControl state={presenter} members={participantPresence ?? []} />}
         led={
           <LedStrip
             state={viewerStatus.connection.tone}
@@ -2306,7 +2314,7 @@ export function ViewerPage({
             comic={viewerStatus.connection.comic}
           />
         }
-      />
+      />}
       <main className={`lr-room${theaterMode ? " is-theater" : ""}`}>
         <h1 className="visually-hidden">
           {hostDisplayName
@@ -2314,6 +2322,11 @@ export function ViewerPage({
             : t("viewer.titleFallback")}
         </h1>
         <div className="lr-scene" id="viewer-stage">
+          {delegatedSharing && !pictureOnly ? (
+            <PresenterStage state={presenter}
+              launchedByClient={launchedByClient} sfu={routeOptions?.sfu ?? true}
+              sfuOnly={routeOptions?.sfuOnly ?? true} />
+          ) : <>
           <StageTv
             live={presentation.hasCurrentFrame || presentation.hasRetainedFrame}
             label={t("viewer.stageAria")}
@@ -2462,7 +2475,8 @@ export function ViewerPage({
               />
             )}
           </div>
-          <RoomInteractions session={interactionSession}
+          </>}
+          {!pictureOnly && <RoomInteractions session={interactionSession}
             voiceState={roomVoice}
             voice={roomVoiceSession ? {
               content: onSelect => <RoomVoicePanel session={roomVoiceSession} onSelectParticipant={onSelect}
@@ -2484,9 +2498,9 @@ export function ViewerPage({
             onSelect={(key) =>
               setSelectedPawn((current) => (current === key ? null : key))
             }
-          />
+          />}
         </div>
-        <div className="lr-deck">
+        {!pictureOnly && <div className="lr-deck">
           <div className="lr-row lr-viewer-summary-row">
             <div className="lr-row-group lr-viewer-room-slot">
               <FieldCap k="common.roomCode" />
@@ -2676,7 +2690,7 @@ export function ViewerPage({
               />
             </Row>
           ) : null}
-        </div>
+        </div>}
       </main>
     </div>
   );

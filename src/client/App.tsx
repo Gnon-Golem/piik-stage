@@ -407,6 +407,7 @@ function SiteAccessGate({
         hostRoomSessionAvailable={capabilities?.hostRoomSession === true}
         launchedByClient={launchedByClient}
         sfuAvailable={capabilities?.sfu === true}
+        delegatedSharing={capabilities?.delegatedSharing}
         sfuOnly={capabilities?.sfuOnly === true}
         natPredictionAvailable={capabilities?.natPrediction === true}
         onAuthorizationRequired={() =>

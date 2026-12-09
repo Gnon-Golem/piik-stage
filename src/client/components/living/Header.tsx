@@ -129,7 +129,7 @@ function BrowserHelpMenu({ diagnosticControl }: { diagnosticControl?: React.Reac
   </>;
 }
 
-export function HeaderControls({ diagnosticControl, appControl }: { diagnosticControl?: React.ReactNode; appControl?: React.ReactNode } = {}) {
+export function HeaderControls({ diagnosticControl, appControl, roomControl }: { roomControl?: React.ReactNode; diagnosticControl?: React.ReactNode; appControl?: React.ReactNode } = {}) {
   const { vis, t } = useCopy();
   const controls = useRef<HTMLDivElement>(null), trigger = useRef<HTMLSpanElement>(null), options = useRef<HTMLDivElement>(null);
   const focusInline = useRef(false);
@@ -192,6 +192,7 @@ export function HeaderControls({ diagnosticControl, appControl }: { diagnosticCo
           if (event.target === event.currentTarget) setOpen(event.newState === "open");
         }}>
         <div className="lr-header-settings">
+          {roomControl}
           <LanguageControl />
           <Tooltip kind={theme === "dark" ? "hint-theme-light" : "hint-theme-dark"} text={vis ? undefined : themeTitle} place="below" align="end">
             {themeButton}
@@ -206,11 +207,13 @@ export function HeaderControls({ diagnosticControl, appControl }: { diagnosticCo
 export function AppHeader({
   led,
   homeHref = "/",
+  roomControl,
   diagnosticControl,
   onAppConnected,
   atHome = false,
 }: {
   led?: React.ReactNode;
+  roomControl?: React.ReactNode;
   homeHref?: string;
   diagnosticControl?: React.ReactNode;
   onAppConnected?: () => void;
@@ -230,7 +233,7 @@ export function AppHeader({
       </a>}
       <div className="lr-top-right">
         {led}
-        <HeaderControls diagnosticControl={diagnosticControl}
+        <HeaderControls roomControl={roomControl} diagnosticControl={diagnosticControl}
           appControl={homeHref !== "/client" ? <AppConnectionButton onConnected={onAppConnected} /> : undefined} />
       </div>
     </header>

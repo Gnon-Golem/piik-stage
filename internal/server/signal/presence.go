@@ -149,6 +149,7 @@ func (s *Server) handleDisconnect(sess *session) {
 	if disconnected == nil {
 		return
 	}
+	s.retireMemberPicture(sess)
 	s.router.disconnectParticipant(disconnected.RoomID, disconnected.PeerID, sess.sessionID)
 	s.disconnectRoomVoice(disconnected.RoomID, disconnected.PeerID, sess.sessionID)
 	s.refreshRemoteInputMembers(disconnected.RoomID)
@@ -226,6 +227,9 @@ func (s *Server) abandonRoom(roomID string) error {
 // closeRoom closes the host session first, then
 // viewers in store order, each told room-closed then closed with 1000.
 func (s *Server) closeRoom(closed room.ClosedRoom) {
+	if s.presentations[closed.RoomID] != nil {
+		_ = s.appointPresenter(closed.RoomID, "")
+	}
 	s.closeRoomVoice(closed.RoomID)
 	s.clearRoomGraceTimers(closed.RoomID)
 	s.clearRoomViewerEvidence(closed.RoomID)
@@ -292,6 +296,7 @@ func (s *Server) closeRevokedViewerSession(sessionID string) {
 	}
 	if sess.sessionID == sessionID {
 		sess.clearAuthenticationTimer()
+		s.retireMemberPicture(sess)
 		sess.revoked = true
 	}
 	if s.sessionsByID[sessionID] == sess {

@@ -38,7 +38,9 @@ type outbound struct {
 // guarded by Server.mu except conn, ctx, cancel, wake and readerDone, which
 // are immutable after accept.
 type session struct {
-	conn *websocket.Conn
+	pictureParent *session
+	pictureTicket string
+	conn          *websocket.Conn
 	// ctx is cancelled by terminate(); coder/websocket closes the socket
 	// when the context of a pending Read or Write expires.
 	ctx    context.Context

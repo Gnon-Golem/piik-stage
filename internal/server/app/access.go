@@ -44,6 +44,7 @@ type siteAccessOptions struct {
 type siteAccessGate struct {
 	password   string
 	signingKey [32]byte
+	stage      bool
 	secure     bool
 	now        func() int64
 	ttlSeconds int
@@ -155,6 +156,12 @@ func (a *siteAccessGate) createCookie() string {
 }
 
 func (a *siteAccessGate) cookieName() string {
+	if a.stage {
+		if a.secure {
+			return "__Host-piik-stage-access"
+		}
+		return "piik-stage-access"
+	}
 	if a.secure {
 		return "__Host-piik-site-access"
 	}

@@ -75,10 +75,11 @@ type SFUConfig struct {
 // Config describes runtime configuration. Zero values mean open site
 // access, process-memory rooms, and no SFU fallback.
 type Config struct {
-	Env           Environment
-	Port          int
-	ListenHost    string
-	PublicBaseURL *url.URL
+	DelegatedSharing bool
+	Env              Environment
+	Port             int
+	ListenHost       string
+	PublicBaseURL    *url.URL
 	// TLS is optional direct HTTPS. Reverse-proxy deployments leave it nil.
 	TLS *tls.Config
 	// AllowedOrigins is a membership test only; map order is not observable.
@@ -173,7 +174,7 @@ func Load(env map[string]string) (Config, error) {
 			protocol.MaxIceServerURLs-protocol.MaxNatPredictionAuxiliaryStunURLs)
 	}
 	var stunListeners []string
-	if len(stunURLs) > 0 {
+	if len(stunURLs) > 0 && env["STUN_EXTERNAL_ONLY"] != "true" {
 		stunListeners, err = stunListenAddresses(env["STUN_LISTEN_HOST"], natPredictionEnabled)
 		if err != nil {
 			return Config{}, err
@@ -209,7 +210,7 @@ func Load(env map[string]string) (Config, error) {
 	}
 
 	return Config{
-		Env:                       environment,
+		DelegatedSharing: env["PIIK_DELEGATED_SHARING"] == "true", Env: environment,
 		Port:                      int(port),
 		ListenHost:                listenHost,
 		PublicBaseURL:             publicBaseURL,

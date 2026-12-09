@@ -92,6 +92,7 @@ func (s *Server) route(
 			AudioPresence:              true,
 			CoPlayPresence:             true,
 			HostRoomSession:            true,
+			DelegatedSharing:           s.config.DelegatedSharing,
 		})
 		return
 	}

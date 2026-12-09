@@ -400,6 +400,7 @@ func TestStoppedPublicationReauthenticationPreservesRoomSessionFence(t *testing.
 // ---------------------------------------------------------------------------
 
 type harnessOptions struct {
+	delegatedSharing                    bool
 	authenticationTimeoutMs             int
 	viewerDisconnectGraceMs             int
 	roomEmptyTimeoutMs                  int64
@@ -489,6 +490,7 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 		t.Fatal(err)
 	}
 	server, err := New(Options{
+		DelegatedSharing:          options.delegatedSharing,
 		Store:                     store,
 		EndpointMediaCopyCapacity: orValue(options.endpointMediaCopyCapacity, 2),
 		SfuFallback:               options.sfu,
