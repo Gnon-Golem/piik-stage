@@ -296,6 +296,13 @@ func DecodeClientMessage(data []byte) (ClientMessage, error) {
 		return decodeSetDisplayName(data)
 	case "set-sharing-paused":
 		return decodeSetSharingPaused(data)
+	case "stage-action":
+		var m StageAction
+		_, err := decodeObject(data, &m)
+		if err != nil || !m.Valid() {
+			return nil, errors.New("invalid stage action")
+		}
+		return m, nil
 	case "assign-presenter":
 		var m AssignPresenterMessage
 		_, err := decodeObject(data, &m)

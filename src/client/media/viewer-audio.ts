@@ -27,6 +27,7 @@ export class VoicePlaybackContext {
 export class ViewerAudio {
   private level = 1;
   private muted = false;
+  private audible = true;
   private boostAvailable = typeof AudioContext !== "undefined";
   private context: AudioContext | null = null;
   private gain: GainNode | null = null;
@@ -95,6 +96,11 @@ export class ViewerAudio {
     this.onChange(this.snapshot);
   }
 
+  setAudible(audible: boolean): void {
+    this.audible = audible;
+    this.sync();
+  }
+
   setMuted(muted: boolean): void {
     if (this.disposed) return;
     this.muted = muted;
@@ -157,12 +163,12 @@ export class ViewerAudio {
     const boosted = this.context?.state === "running" && this.source !== null;
     if (this.gain) {
       this.gain.gain.value =
-        boosted && !this.muted && !this.video.paused && !this.video.ended
+        boosted && this.audible && !this.muted && !this.video.paused && !this.video.ended
           ? this.level
           : 0;
     }
     this.video.volume = Math.min(this.level, 1);
-    this.video.muted = this.muted || this.level === 0 || boosted;
+    this.video.muted = !this.audible || this.muted || this.level === 0 || boosted;
     // iPhone may ignore volume writes; echoes must match actual native state,
     // while the requested listening level stays owned by the gain graph.
     this.nativeVolume = this.video.volume;

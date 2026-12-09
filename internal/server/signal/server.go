@@ -148,7 +148,7 @@ type graceTimer struct {
 
 // Server owns room signaling and serializes its effects.
 type Server struct {
-	presentations map[string]*pictureRoom
+	presentations map[string]*roomStage
 	pictureRooms  map[string]*pictureRoom
 	// ponytail: global lock, per-room locks if throughput matters
 	mu sync.Mutex
@@ -291,7 +291,7 @@ func New(options Options) (*Server, error) {
 	s.armHeartbeat()
 	s.mu.Unlock()
 	if options.DelegatedSharing {
-		s.presentations = make(map[string]*pictureRoom)
+		s.presentations = make(map[string]*roomStage)
 		s.pictureRooms = make(map[string]*pictureRoom)
 	}
 	return s, nil
@@ -1070,7 +1070,8 @@ func (s *Server) completeAuthentication(sess *session, request authRequest, part
 
 	s.sendViewerPresence(roomID)
 	if s.presentations != nil && sess.pictureParent == nil {
-		if participant.Role == protocol.RoleHost && s.presentations[roomID] == nil {
+		st := s.presentations[roomID]
+		if participant.Role == protocol.RoleHost && (st == nil || st.mode == "single" && st.main == "") {
 			if err := s.appointPresenter(roomID, participant.PeerID); err != nil {
 				s.sendError(sess, "SERVER_ERROR", "Picture room unavailable")
 			}
@@ -1263,7 +1264,14 @@ func routeParticipant(sess *session, authenticated *authenticatedSession) authen
 func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authenticatedSession, message protocol.ClientMessage) {
 	if s.presentations != nil {
 		switch cmd := message.(type) {
+		case protocol.StageAction:
+			s.handleStageAction(sess, authenticated, cmd)
+			return
 		case protocol.AssignPresenterMessage:
+			if st := s.presentations[authenticated.roomID]; st != nil && st.mode != "single" {
+				s.sendError(sess, "FORBIDDEN", "Switch to single share first")
+				return
+			}
 			if authenticated.role != protocol.RoleHost || sess.pictureParent != nil {
 				s.sendError(sess, "FORBIDDEN", "Only the room owner can appoint a presenter")
 				return

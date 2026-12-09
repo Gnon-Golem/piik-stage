@@ -2218,3 +2218,20 @@ svg[data-comic-motion="still"] .lr-person-eyes > ellipse {
 .lr-presenter-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 12ch; }
 .presenter-picture .lr-app, .presenter-picture .lr-room { min-height: 0; margin: 0; padding: 0; width: 100%; }
 .presenter-stage > p { text-align: center; }
+
+.stage-strip, .stage-strip form, .stage-caption { display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:.6rem; }
+.stage-strip { margin:.65rem auto; }
+.stage-strip input { background:var(--surface); border:1px solid currentColor; color:inherit; border-radius:1.5rem; padding:.5rem .85rem; font:inherit; min-width:0; }
+.stage-strip input[type=text] { width:min(27rem,95%); }
+.stage-strip input[type=number] { width:6rem; }
+.stage-screens { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; }
+.stage-screens .presenter-picture { min-width:0; }
+.stage-screens .is-main { grid-column:1/-1; order:-1; }
+.stage-screens .lr-scene, .stage-screens .lr-tv { width:100%; max-width:100%; min-width:0; }
+.stage-caption { padding:.4rem; font-weight:600; }
+.stage-cinema { position:relative; overflow:hidden; width:100%; aspect-ratio:16/9; border-radius:1rem; background:#151719; color:white; display:grid; place-items:center; }
+.stage-cinema video,.stage-cinema iframe { display:block; width:100%; height:100%; border:0; }
+@media(max-width:700px) { .stage-screens {grid-template-columns:repeat(2,minmax(0,1fr));} }
+/* Keep the source controls reachable when the local publisher occupies a thumbnail. */
+.stage-screens .presenter-picture:has(.lr-source-picker) { grid-column:1/-1; }
+.stage-screens .lr-tv-screen:has(.lr-source-picker) { min-height:min(24rem,75dvh); }

@@ -228,7 +228,7 @@ func (s *Server) abandonRoom(roomID string) error {
 // viewers in store order, each told room-closed then closed with 1000.
 func (s *Server) closeRoom(closed room.ClosedRoom) {
 	if s.presentations[closed.RoomID] != nil {
-		_ = s.appointPresenter(closed.RoomID, "")
+		s.clearStage(closed.RoomID)
 	}
 	s.closeRoomVoice(closed.RoomID)
 	s.clearRoomGraceTimers(closed.RoomID)

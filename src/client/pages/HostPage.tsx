@@ -4039,7 +4039,7 @@ export function HostPage({
   return (
     <div className="lr-app">
       {!pictureRoom && <AppHeader
-        roomControl={delegatedSharing && room && <PresenterControl state={presenter} members={participantPresence}
+        roomControl={delegatedSharing && room && <PresenterControl state={presenter} setMode={mode => signalRef.current?.send({type:"stage-action", action:"mode", value:mode})} members={participantPresence}
               assign={peerId => signalRef.current?.send({ type: "assign-presenter", peerId })} />}
         atHome
         onAppConnected={() => {
@@ -4060,7 +4060,8 @@ export function HostPage({
         </h1>
         <div className="lr-scene">
           {delegatedSharing ? (room ? (
-            <PresenterStage state={presenter}
+            <PresenterStage state={presenter} owner={true} chat={interactionSession}
+              members={participantPresence ?? []} send={command => signalRef.current?.send(command)}
               launchedByClient={launchedByClient} sfu={sfuAvailable} sfuOnly={sfuOnly} />
           ) : (
             <div className="presenter-entry">

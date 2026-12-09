@@ -97,6 +97,11 @@ func (s *Server) route(
 		return
 	}
 
+	if path == "/api/stage/bilibili" && s.config.DelegatedSharing {
+		s.handleBiliSource(writer, request)
+		return
+	}
+
 	if path == "/api/site-access" {
 		s.handleSiteAccess(writer, request)
 		return

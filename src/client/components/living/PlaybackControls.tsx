@@ -26,10 +26,11 @@ export type SharingAudioControl = Pick<ViewerAudioSnapshot, "level" | "muted"> &
 // Reflect the existing media element; binding, autoplay recovery and room
 // presentation retain their existing owners.
 export function PlaybackControls({
-  videoRef, stream, audioTrackKey, audioAvailable, canPlay, theaterMode, onPlay, onPause,
+  audible = true, videoRef, stream, audioTrackKey, audioAvailable, canPlay, theaterMode, onPlay, onPause,
   onToggleTheater, onReconnect, reconnectAvailable,
   overlayAction, overlaySettings, remoteActions, settings, sharingAudio,
 }: {
+  audible?: boolean;
   videoRef: RefObject<HTMLVideoElement | null>;
   stream: MediaStream | null;
   audioTrackKey?: string;
@@ -121,6 +122,8 @@ export function PlaybackControls({
       document.removeEventListener("fullscreenchange", syncFullscreen);
     };
   }, [videoRef, controlsSharingAudio]);
+
+  useEffect(() => { audioRef.current?.setAudible(audible); }, [audible, controlsSharingAudio, videoRef]);
 
   useEffect(() => {
     audioRef.current?.bind(stream);

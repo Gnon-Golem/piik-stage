@@ -142,6 +142,7 @@ import { nativeRelayCapacity } from "../native/wire";
 
 interface ViewerPageProps {
   pictureOnly?: boolean;
+  pictureAudible?: boolean;
   roomId: string;
   viewerGrant?: string;
   invalidGrant?: boolean;
@@ -176,6 +177,7 @@ function readStickPositions() {
 
 export function ViewerPage({
   pictureOnly = false,
+  pictureAudible = true,
   roomId,
   viewerGrant,
   invalidGrant = false,
@@ -2323,7 +2325,8 @@ export function ViewerPage({
         </h1>
         <div className="lr-scene" id="viewer-stage">
           {delegatedSharing && !pictureOnly ? (
-            <PresenterStage state={presenter}
+            <PresenterStage state={presenter} owner={false} chat={interactionSession}
+              members={participantPresence ?? []} send={command => signalRef.current?.send(command)}
               launchedByClient={launchedByClient} sfu={routeOptions?.sfu ?? true}
               sfuOnly={routeOptions?.sfuOnly ?? true} />
           ) : <>
@@ -2365,7 +2368,7 @@ export function ViewerPage({
                 });
               }}
             />
-            <PlaybackControls
+            <PlaybackControls audible={pictureAudible}
               overlayAction={<RoomChatToggle session={interactionSession} />}
               overlaySettings={interactionSession && <RoomChatOverlaySettings session={interactionSession} />}
               remoteActions={<RemoteControl channel={inputRoute.current} videoRef={videoRef}

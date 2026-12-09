@@ -67,6 +67,7 @@ export function writeWebLicenseNotices(repositoryRoot, outputFile, packages = WE
   mkdirSync(dirname(outputFile), { recursive: true });
   writeFileSync(outputFile, "Third-party software notices\n" +
     "Piik's MIT license does not replace the following component licenses.\n" +
+    section("SyncTV v1.0.19 (MIT)", readFileSync(join(root,"licenses","SyncTV-MIT.txt"),"utf8")) +
     [...entries].sort(([a], [b]) => a.localeCompare(b)).map(([, body]) => body).join(""));
 }
 

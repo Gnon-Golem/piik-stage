@@ -1060,6 +1060,11 @@ export const clientMessageSchema = z.union([
       routePolicy: routePolicySchema,
     })
     .strict(),
+  z.object({
+    type: z.literal("stage-action"), action: z.enum(["mode", "main", "publish", "withdraw", "source", "play", "pause", "seek"]),
+    value: z.string().max(8192).optional(), generation: opaqueIdSchema.optional(),
+    position: z.number().min(0).max(604800).optional(),
+  }).strict(),
   z.object({ type: z.literal("assign-presenter"), peerId: opaqueIdSchema }).strict(),
   z.object({ type: z.literal("abandon-room") }).strict(),
 ]);
@@ -1309,6 +1314,10 @@ export const serverMessageSchema = z.union([
     .strict(),
   z.object({
     type: z.literal("presenter-state"),
+    mode: z.enum(["single","multi","watch"]).optional(),
+    sources: z.array(z.object({peerId: opaqueIdSchema, roomId: roomCodeSchema,
+      role: z.enum(["host","viewer"]), ticket: z.string()})).max(4).optional(),
+    watch: z.object({url:z.string(), generation:opaqueIdSchema, position:z.number(), playing:z.boolean()}).optional(),
     peerId: opaqueIdSchema.optional(), roomId: roomCodeSchema.optional(),
     role: z.enum(["host", "viewer"]).optional(), ticket: z.string().optional(),
   }).strict(),

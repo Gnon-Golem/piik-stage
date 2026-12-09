@@ -63,6 +63,25 @@ describe("Viewer local audio", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+  it("silences a thumbnail on native and amplified playback and restores its listening level", () => {
+    const video = new PlaybackVideo();
+    const audio = new ViewerAudio(video as unknown as HTMLVideoElement, vi.fn());
+    audio.setAudible(false);
+    expect(video.muted).toBe(true);
+    audio.bind(new AudioStream([audioTrack()]) as unknown as MediaStream);
+    audio.setLevel(1.5);
+    const context = PlaybackContext.instances[0];
+    context.start();
+    expect(context.gain.gain.value).toBe(0);
+    audio.setAudible(true);
+    expect(context.gain.gain.value).toBe(1.5);
+    audio.setMuted(true);
+    audio.setAudible(false);
+    audio.setAudible(true);
+    expect(context.gain.gain.value).toBe(0);
+    audio.dispose();
+  });
+
   it("retains gain on its mute echo when the system ignores volume writes", () => {
     const video = new PlaybackVideo();
     Object.defineProperty(video, "volume", { get: () => 1, set: () => {} });
