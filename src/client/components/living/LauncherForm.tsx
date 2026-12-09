@@ -1,7 +1,6 @@
 import { useId, useLayoutEffect, useRef, type CSSProperties, type FormEvent, type MouseEvent, type ReactNode } from "react";
-import { BrandMark } from "./BrandMark";
+import { ObservatoryMark } from "./Observatory";
 import { Tooltip } from "./Tooltip";
-import { WelcomeLine } from "./WelcomeLine";
 import { SiteAddressEntry } from "./SiteAddressEntry";
 import { Btn, Pill } from "./primitives";
 import { HintComic, type HintKind } from "./hints";
@@ -124,10 +123,9 @@ export function LauncherForm({
     <form className="lr-client-launch-panel" onSubmit={onSubmit}>
       <header className="lr-client-launch-heading">
         <div className="lr-client-launch-brand">
-          <BrandMark size={52} motion="once" />
-          <h1 className="lr-client-launch-title">Piik<span className="lr-client-brand-dot">.</span> <small>App</small></h1>
+          <ObservatoryMark />
+          <h1 className="lr-client-launch-title">星空共赏 <small>Piik App</small></h1>
         </div>
-        <WelcomeLine />
       </header>
 
       {children}

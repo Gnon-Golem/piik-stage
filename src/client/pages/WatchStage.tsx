@@ -294,7 +294,7 @@ export function WatchStage({
           chat={chat}
         />
       ) : (
-        <p>{t("stage.waiting")}</p>
+        <div className="sky-empty-screen"><span aria-hidden="true">✧</span><p>{t("stage.waiting")}</p></div>
       )}
     </section>
   );

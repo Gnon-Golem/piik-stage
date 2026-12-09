@@ -665,12 +665,6 @@ body.lr-theater-open .lr-top { visibility: hidden; }
   margin: 20px auto 0;
 }
 .lr-couch-seating { position: relative; max-width: 100%; margin: auto; }
-.lr-couch-benches {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-.lr-couch-benches > svg { display: block; width: 100%; height: 108px; }
 .lr-pawns {
   position: relative;
   display: grid;

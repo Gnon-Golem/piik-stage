@@ -22,6 +22,7 @@ import {
   type CodeEntryPolicy,
   type RoutePolicy,
 } from "../../shared/protocol";
+import { AuditoriumHeading, LobbyActions, ObservatoryHero } from "../components/living/Observatory";
 import { PresenterControl } from "../components/living/PresenterControl";
 import { PresenterStage, type PresenterState } from "./PresenterStage";
 import { AppHeader, LedStrip } from "../components/living/Header";
@@ -4021,7 +4022,7 @@ export function HostPage({
   // operation results may coexist with it; wording is not a status identity.
   const titleContent = titleFrames(hostStatus.titleFrameKey);
   useDocumentTitle([room?.roomId, titleContent.label, hostStatus.titleMarker], titleContent.variations,
-    `${lang}:${vis}:${hostStatus.titleFrameKey}:${room?.roomId ?? ""}`, !pictureRoom);
+    `${lang}:${vis}:${hostStatus.titleFrameKey}:${room?.roomId ?? ""}`, !pictureRoom && (!delegatedSharing || Boolean(room)));
   const audioBitrateCeiling = Math.min(MAX_AUDIO_SEND_BITRATE, nativeActive
     ? nativeConnection.current?.health.nativeMedia.maxAudioBitrate ?? MAX_AUDIO_SEND_BITRATE
     : MAX_AUDIO_SEND_BITRATE);
@@ -4054,20 +4055,22 @@ export function HostPage({
         }
       />}
 
-      <main className={`lr-room${theaterMode ? " is-theater" : ""}`}>
+      <main className={`lr-room${theaterMode ? " is-theater" : ""}${delegatedSharing && !room ? " sky-hall sky-lobby" : ""}`}>
         <h1 className="visually-hidden">
           {t("host.title", { name: hostPresence?.displayName ?? displayName })}
         </h1>
+        {delegatedSharing && room && <AuditoriumHeading roomId={room.roomId} />}
         <div className="lr-scene">
           {delegatedSharing ? (room ? (
             <PresenterStage state={presenter} owner={true} chat={interactionSession}
               members={participantPresence ?? []} send={command => signalRef.current?.send(command)}
               launchedByClient={launchedByClient} sfu={sfuAvailable} sfuOnly={sfuOnly} />
           ) : (
-            <div className="presenter-entry">
-              <button className="lr-btn" onClick={() => void createIdleRoom()} disabled={roomMutating}>创建房间</button>
-              <a className="lr-btn" href="/join">加入房间</a>
-            </div>
+            <>
+              <ObservatoryHero />
+              <LobbyActions create={() => void createIdleRoom()} busy={roomMutating} />
+              {noticeText && <p role="status">{noticeText}</p>}
+            </>
           )) : <>
           <StageTv
             live={phase === "live"}
@@ -4457,7 +4460,7 @@ export function HostPage({
             }
           />
           </>}
-          {!pictureRoom && <RoomInteractions session={room ? interactionSession : null}
+          {!pictureRoom && (!delegatedSharing || room) && <RoomInteractions session={room ? interactionSession : null}
             voiceState={roomVoice}
             voice={room && roomVoiceSession ? {
               content: onSelect => <RoomVoicePanel session={roomVoiceSession} onSelectParticipant={onSelect}
@@ -4498,7 +4501,7 @@ export function HostPage({
 
         {!pictureRoom && <div className="lr-deck">
           <div className="lr-row lr-host-summary-row">
-            <div className="lr-row-group lr-host-room-slot">
+            {(!delegatedSharing || room) && <div className="lr-row-group lr-host-room-slot">
               <FieldCap k="common.roomCode" />
               {room ? <>
                 <RoomChip
@@ -4517,7 +4520,7 @@ export function HostPage({
                 disabled={roomMutating || phase === "starting"}
                 busy={roomMutation === "creation"}
               />}
-            </div>
+            </div>}
             <div className="lr-host-personal-controls">
               <div className="lr-row-group lr-group-name lr-host-identity-slot">
                 {editingDisplayName ? (

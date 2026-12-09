@@ -25,6 +25,7 @@ import {
   isClientActivated,
   type ViewerRoute,
 } from "./lib/session";
+import { ObservatoryHero } from "./components/living/Observatory";
 import { AppHeader } from "./components/living/Header";
 import { Btn, Pill } from "./components/living/primitives";
 import { Comic, type ComicKind } from "./components/living/Comic";
@@ -420,7 +421,8 @@ function SiteAccessGate({
   return (
     <div className="lr-app">
       <AppHeader atHome={surface === "host"} />
-      <main className="lr-join">
+      <main className="sky-hall sky-access">
+        <ObservatoryHero />
         {access.kind === "checking" ? (
           <LoadingStatus label="gate.checking" />
         ) : access.kind === "unavailable" ? (
@@ -438,7 +440,7 @@ function SiteAccessGate({
           </div>
         ) : (
           <form className="lr-join-panel" onSubmit={(event) => void submit(event)}>
-            <Comic kind="site-access" theme="paper" />
+            <span className="sky-ticket-icon"><Glyph name="key" size={23}/></span>
             {vis ? null : (
               <div className="lr-access-text">
                 <h1>{t("gate.title")}</h1>

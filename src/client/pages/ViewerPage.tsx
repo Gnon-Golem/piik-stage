@@ -71,6 +71,7 @@ import { useDocumentTitle } from "../ui/document-title";
 import { deriveViewerStatus, deriveParticipantStatus } from "../ui/media-status";
 import { clearViewerGrant, getStableClientId } from "../lib/session";
 import { createOpaqueId } from "../lib/opaque-id";
+import { AuditoriumHeading } from "../components/living/Observatory";
 import { PresenterControl } from "../components/living/PresenterControl";
 import { PresenterStage, type PresenterState } from "./PresenterStage";
 import { SignalingClient } from "../lib/signaling";
@@ -2323,6 +2324,7 @@ export function ViewerPage({
             ? t("viewer.title", { name: hostDisplayName })
             : t("viewer.titleFallback")}
         </h1>
+        {!pictureOnly && delegatedSharing && <AuditoriumHeading roomId={roomId} />}
         <div className="lr-scene" id="viewer-stage">
           {delegatedSharing && !pictureOnly ? (
             <PresenterStage state={presenter} owner={false} chat={interactionSession}

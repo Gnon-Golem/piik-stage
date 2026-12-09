@@ -2,7 +2,7 @@
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { browserDebugEnabled, debugError, downloadBrowserDebug, withBrowserDebug } from "../../lib/debug";
-import { BrandMark } from "./BrandMark";
+import { ObservatoryMark } from "./Observatory";
 import { Tooltip } from "./Tooltip";
 import type { ComicKind } from "./Comic";
 import { useCopy } from "../../ui/copy";
@@ -222,15 +222,15 @@ export function AppHeader({
   const { t } = useCopy();
   return (
     <header className="lr-top">
-      {homeHref !== "/client" && <a
+      <a
         className="lr-brand"
         href={withBrowserDebug(homeHref)}
         aria-label={t("brand.home")}
         aria-current={atHome ? "page" : undefined}
       >
         {!atHome && <Glyph name="chevron" size={14} className="lr-home-arrow" />}
-        <BrandMark size={34} motion="once" />
-      </a>}
+        <ObservatoryMark /><span className="sky-wordmark">星空共赏</span>
+      </a>
       <div className="lr-top-right">
         {led}
         <HeaderControls roomControl={roomControl} diagnosticControl={diagnosticControl}

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { StartupFailure } from "./components/living/StartupFailure";
 import "./styles.css";
+import "./observatory.css";
 
 async function main() {
   let app = <App />;

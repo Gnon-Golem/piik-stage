@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { AppHeader } from "../components/living/Header";
 import { JoinCodeForm } from "../components/living/JoinRoomForms";
-import { HintComic } from "../components/living/hints";
+import { ObservatoryHero } from "../components/living/Observatory";
 import { useCopy } from "../ui/copy";
 import { roomRouteForExplicitEntry } from "../lib/session";
 
@@ -25,20 +25,14 @@ export function JoinPage() {
   return (
     <div className="lr-app">
       <AppHeader />
-      <main className="lr-join">
+      <main className="sky-hall sky-access">
+        <ObservatoryHero />
         <JoinCodeForm
           value={roomId}
           rejectedAttempt={rejectedAttempt}
           onChange={(value) => { setRoomId(value); setRejectedAttempt(0); }}
           onSubmit={join}
         >
-          <span
-            className="lr-join-door"
-            role="img"
-            aria-label={t("join.title")}
-          >
-            <HintComic kind="hint-join-go" size={280} />
-          </span>
           {vis ? null : (
             <div className="lr-access-text">
               <h1>{t("join.title")}</h1>
