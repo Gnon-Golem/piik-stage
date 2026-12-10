@@ -1,300 +1,259 @@
+import { useState, useSyncExternalStore } from "react";
 import { useCopy } from "../ui/copy";
-import { useEffect, useRef, useState } from "react";
-import {
-  RoomChatOverlay,
-  RoomChatToggle,
-} from "../components/living/RoomChatOverlay";
+import type { ParticipantPresenceEntry } from "../../shared/protocol";
+import { labelParticipantNames } from "../lib/viewer-presence";
 import type { RoomInteractionSession } from "../lib/room-interactions";
 import type { PresenterState, StageSend } from "./PresenterStage";
+import { WatchLibrary } from "./WatchLibrary";
+import { WatchMovie } from "./WatchMovie";
+import type { Account } from "./watch-library";
+import "./watch-stage.css";
 
-const biliID = /^BV[0-9a-zA-Z]{10}$/;
-export function parseWatchInput(
-  input: string,
-  t: ReturnType<typeof useCopy>["t"],
-): string {
-  const text = input.trim();
-  const url = new URL(
-    biliID.test(text) ? "https://www.bilibili.com/video/" + text : text,
-  );
-  if (url.protocol !== "https:" || url.username || url.password)
-    throw Error(t("stage.invalidVideo"));
-  if (
-    ["bilibili.com", "www.bilibili.com", "m.bilibili.com"].includes(
-      url.hostname,
-    )
-  ) {
-    const id = /^\/video\/(BV[a-zA-Z0-9]{10})\/?$/.exec(url.pathname)?.[1];
-    const p = Number(url.searchParams.get("p") ?? "1");
-    if (!id || !Number.isInteger(p) || p < 1 || p > 10000)
-      throw Error(t("stage.invalidBV"));
-    return "https://www.bilibili.com/video/" + id + "?p=" + p;
-  }
-  if (url.hostname === "b23.tv") throw Error(t("stage.shortLink"));
-  return url.href;
-}
-
-type Watch = NonNullable<PresenterState["watch"]>;
-function Movie({
-  watch,
-  owner,
-  send,
-  chat,
-}: {
-  watch: Watch;
-  owner: boolean;
-  send: StageSend;
-  chat: RoomInteractionSession | null;
-}) {
-  const { t } = useCopy();
-  const video = useRef<HTMLVideoElement>(null);
-  const [direct, setDirect] = useState<string>();
-  const [embed, setEmbed] = useState(false);
-  const [error, setError] = useState("");
-  const [blocked, setBlocked] = useState(false);
-  const [seek, setSeek] = useState("");
-  const [elapsed, setElapsed] = useState(watch.position);
-  const [duration, setDuration] = useState(0);
-  const url = new URL(watch.url);
-  const id =
-    url.hostname === "www.bilibili.com" ? url.pathname.split("/")[2] : "";
-  const part = url.searchParams.get("p") ?? "1";
-  const anchor = useRef({ watch, at: performance.now() });
-  useEffect(() => {
-    anchor.current = { watch, at: performance.now() };
-  }, [watch]);
-  const target = () => {
-    const { watch: w, at } = anchor.current;
-    return w.position + (w.playing ? (performance.now() - at) / 1000 : 0);
-  };
-  useEffect(() => {
-    if (!id) {
-      setDirect(watch.url);
-      return;
-    }
-    const controller = new AbortController();
-    const query = new URLSearchParams({ bvid: id, p: part });
-    void fetch("/api/stage/bilibili?" + query, {
-      method: "POST",
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) throw Error();
-        const result = (await response.json()) as { url: string };
-        if (!controller.signal.aborted) setDirect(result.url);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setEmbed(true);
-      });
-    return () => controller.abort();
-  }, [id, part, watch.url]);
-  useEffect(() => {
-    const el = video.current;
-    const sync = () => {
-      const time = target();
-      setElapsed(time);
-      if (!el || el.readyState < 1) return;
-      const end = Number.isFinite(el.duration) ? el.duration : Infinity;
-      if (Math.abs(el.currentTime - Math.min(time, end)) > 0.75)
-        el.currentTime = Math.min(time, end);
-      if (!watch.playing) el.pause();
-      else if (el.paused && time < end && !blocked)
-        void el.play().catch(() => setBlocked(true));
-    };
-    sync();
-    el?.addEventListener("loadedmetadata", sync);
-    const timer = window.setInterval(sync, 1000);
-    return () => {
-      clearInterval(timer);
-      el?.removeEventListener("loadedmetadata", sync);
-    };
-  }, [watch, direct, embed, blocked]);
-  function control(action: "play" | "pause" | "seek", position: number) {
-    if (Number.isFinite(position))
-      send({
-        type: "stage-action",
-        action,
-        position: Math.max(0, Math.min(604800, position)),
-        generation: watch.generation,
-      });
-  }
-  // The official player exposes start time and autoplay as URL parameters.
-  // Destroy it on pause to stop sound; seek/play remount at the room's timestamp.
-  const [embedStart, setEmbedStart] = useState({ position: 0, key: 0 });
-  useEffect(() => {
-    if (embed)
-      setEmbedStart((previous) => ({
-        position: Math.floor(target()),
-        key: previous.key + 1,
-      }));
-  }, [watch, embed]);
-  const alignPlayer = () => setEmbedStart(previous => ({
-    position: Math.floor(target()), key: previous.key + 1,
-  }));
-  const iframeQuery = new URLSearchParams({
-    bvid: id ?? "",
-    p: part,
-    t: String(embedStart.position),
-    autoplay: "1",
-    danmaku: "1",
-  });
+function WatchChat({ chat }: { chat: RoomInteractionSession }) {
+  const { t } = useCopy(),
+    state = useSyncExternalStore(chat.subscribe, chat.getSnapshot),
+    [draft, setDraft] = useState("");
   return (
     <>
-      <div className="stage-cinema">
-        {embed ? (
-          watch.playing ? (
-            <iframe
-              key={embedStart.key}
-              title={t("stage.biliPlayer")}
-              src={"https://player.bilibili.com/player.html?" + iframeQuery}
-              allow="autoplay; fullscreen"
-              allowFullScreen
-            />
-          ) : (
-            <p>
-              {t("stage.paused")} · {Math.floor(watch.position)}{" "}
-              {t("stage.seconds")}
-            </p>
-          )
-        ) : direct ? (
-          <video
-            ref={video}
-            src={direct}
-            playsInline
-            preload="metadata"
-            onDurationChange={(e) =>
-              setDuration(
-                Number.isFinite(e.currentTarget.duration)
-                  ? e.currentTarget.duration
-                  : 0,
-              )
-            }
-            onEnded={(e) => {
-              if (owner && watch.playing)
-                control("pause", e.currentTarget.currentTime);
-            }}
-            onError={() =>
-              id ? setEmbed(true) : setError(t("stage.cannotPlay"))
-            }
-          />
-        ) : (
-          <p>{t("stage.resolving")}</p>
+      <div className="watch-chat-log" role="log">
+        {state.messages.map(
+          (m) =>
+            m.payload.kind === "chat" && (
+              <p key={m.id}>
+                <strong>{m.sender.displayName}</strong>
+                <span>{m.payload.text}</span>
+              </p>
+            ),
         )}
-        <RoomChatOverlay session={chat} visible />
       </div>
-      <div className="stage-strip">
-        {owner && (
-          <button
-            className="lr-btn is-compact"
-            onClick={() => control(watch.playing ? "pause" : "play", target())}
-          >
-            {watch.playing ? t("stage.pause") : t("stage.play")}
-          </button>
-        )}
-        <output>
-          {Math.floor(elapsed)} {t("stage.seconds")}
-          {duration > 0 &&
-            " / " + Math.floor(duration) + " " + t("stage.seconds")}
-        </output>
-        {owner && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (seek !== "") control("seek", Number(seek));
-            }}
-          >
-            <input
-              type="number"
-              aria-label={t("stage.seekSeconds")}
-              placeholder={t("stage.seconds")}
-              required
-              min="0"
-              max={duration || 604800}
-              value={seek}
-              onChange={(e) => setSeek(e.target.value)}
-            />
-            <button className="lr-btn is-compact">{t("stage.seek")}</button>
-          </form>
-        )}
-        {embed && watch.playing && <button className="lr-btn is-compact" onClick={alignPlayer}>{t("stage.align")}</button>}
-        {blocked && watch.playing && !embed && (
-          <button
-            className="lr-btn"
-            onClick={() => {
-              void video.current
-                ?.play()
-                .then(() => setBlocked(false))
-                .catch(() => setError(t("stage.blocked")));
-            }}
-          >
-            {t("stage.localPlay")}
-          </button>
-        )}
-        <RoomChatToggle session={chat} />
-      </div>
-      {embed && <p role="status">{t("stage.embedNote")}</p>}
-      {error && <p role="alert">{error}</p>}
+      <form
+        className="watch-compose"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (chat.send({ kind: "chat", text: draft.trim() })) setDraft("");
+        }}
+      >
+        <input
+          aria-label={t("watch.chat")}
+          placeholder={t("watch.chat")}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <button
+          className="lr-btn is-compact"
+          disabled={
+            !state.ready ||
+            state.coolingDown ||
+            !!state.pending ||
+            !draft.trim()
+          }
+        >
+          {t("watch.send")}
+        </button>
+      </form>
     </>
   );
 }
 
 export function WatchStage({
-  watch,
+  state,
+  members,
   owner,
   send,
   chat,
 }: {
-  watch?: Watch;
+  state: PresenterState;
+  members: readonly ParticipantPresenceEntry[];
   owner: boolean;
   send: StageSend;
   chat: RoomInteractionSession | null;
 }) {
   const { t } = useCopy();
-  const [input, setInput] = useState("");
-  const [error, setError] = useState("");
+  const [folder, setFolder] =
+    useState<NonNullable<PresenterState["queue"]>[number]>();
+  function library(entry?: NonNullable<PresenterState["queue"]>[number]) {
+    setFolder(entry);
+    setOpen(true);
+  }
+  const [open, setOpen] = useState(false),
+    [account, setAccount] = useState<Account | null>(null);
+  const [tab, setTab] = useState<"queue" | "chat" | "members">("queue"),
+    [filter, setFilter] = useState(""),
+    [confirm, setConfirm] = useState(false);
+  const queue = state.queue ?? [],
+    watch = state.watch,
+    films = queue.filter((e) => !e.folder),
+    index = films.findIndex((e) => e.id === watch?.item),
+    current = films[index];
+  const select = (id: string) =>
+    send({ type: "stage-action", action: "select", value: id });
   return (
-    <section className="presenter-stage" aria-label={t("stage.watch")}>
-      {owner && (
-        <form
-          className="stage-strip"
-          onSubmit={(event) => {
-            event.preventDefault();
-            try {
-              const value = parseWatchInput(input, t);
-              if (value.length > 8192) throw Error(t("stage.tooLong"));
-              send({ type: "stage-action", action: "source", value });
-              setError("");
-            } catch (e) {
-              setError(
-                e instanceof TypeError
-                  ? t("stage.invalidVideo")
-                  : String((e as Error).message),
-              );
-            }
-          }}
-        >
-          <input
-            type="text"
-            aria-label={t("stage.address")}
-            placeholder={t("stage.placeholder")}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            required
-            maxLength={8192}
+    <section
+      className="presenter-stage watch-room"
+      aria-label={t("stage.watch")}
+    >
+      <div className="watch-screen-column">
+        {watch ? (
+          <WatchMovie
+            key={watch.generation}
+            watch={watch}
+            owner={owner}
+            send={send}
+            chat={chat}
+            credential={account?.credential}
+            shared={!!current?.shared}
+            previous={films[index - 1]?.id}
+            next={films[index + 1]?.id}
+            select={select}
           />
-          <button className="lr-btn is-compact">{t("stage.load")}</button>
-        </form>
-      )}
-      {error && <p role="alert">{error}</p>}
-      {watch ? (
-        <Movie
-          key={watch.generation}
-          watch={watch}
+        ) : (
+          <div className="sky-empty-screen watch-empty">
+            <span aria-hidden="true">✧</span>
+            <h3>{t("watch.idle")}</h3>
+            <p>{t(owner ? "watch.start" : "stage.waiting")}</p>
+            {owner && (
+              <button className="lr-btn" onClick={() => library()}>
+                {t("watch.add")}
+              </button>
+            )}
+          </div>
+        )}
+        {current && (
+          <div className="watch-caption">
+            <small>{t("watch.now")}</small>
+            <h3>{current.title}</h3>
+          </div>
+        )}
+      </div>
+      <aside className="watch-sidebar">
+        <header>
+          <h3>{t("watch.room")}</h3>
+        </header>
+        <nav aria-label={t("watch.room")}>
+          {(["queue", "chat", "members"] as const).map((key) => (
+            <button
+              key={key}
+              aria-pressed={key === tab}
+              onClick={() => setTab(key)}
+            >
+              {t(`watch.${key}`)}
+              {key === "queue" && " · " + queue.length}
+              {key === "members" && " · " + members.length}
+            </button>
+          ))}
+        </nav>
+        {tab === "queue" ? (
+          <div className="watch-queue">
+            <div className="watch-actions">
+              <input
+                type="search"
+                value={filter}
+                aria-label={t("watch.search")}
+                placeholder={t("watch.search")}
+                onChange={(e) => setFilter(e.target.value)}
+              />
+              {owner && (
+                <button className="lr-btn is-compact" onClick={() => library()}>
+                  {t("watch.add")}
+                </button>
+              )}
+            </div>
+            <ol>
+              {queue
+                .filter((e) =>
+                  e.title
+                    .toLocaleLowerCase()
+                    .includes(filter.trim().toLocaleLowerCase()),
+                )
+                .map((e) => (
+                  <li
+                    key={e.id}
+                    className={e.id === watch?.item ? "is-current" : ""}
+                  >
+                    <button
+                      disabled={!owner && !e.folder}
+                      onClick={() => (e.folder ? library(e) : select(e.id))}
+                    >
+                      <strong>{e.title}</strong>
+                      <small>
+                        {e.folder
+                          ? t("watch.dynamic")
+                          : e.url.includes("www.bilibili.com/")
+                            ? "Bilibili"
+                            : "HTTPS"}{" "}
+                        {owner &&
+                          "· " +
+                            t(e.shared ? "watch.shared" : "watch.personal")}
+                      </small>
+                    </button>
+                    {owner && (
+                      <button
+                        className="watch-remove"
+                        aria-label={t("watch.remove") + " " + e.title}
+                        onClick={() =>
+                          send({
+                            type: "stage-action",
+                            action: "remove",
+                            value: e.id,
+                          })
+                        }
+                      >
+                        ×
+                      </button>
+                    )}
+                  </li>
+                ))}
+            </ol>
+            {!queue.length && (
+              <p className="watch-hint">{t("watch.noQueue")}</p>
+            )}
+            {filter &&
+              !queue.some((e) =>
+                e.title.toLowerCase().includes(filter.trim().toLowerCase()),
+              ) && <p className="watch-hint">{t("watch.noResults")}</p>}
+            {owner && queue.length > 0 && (
+              <footer>
+                <button
+                  onClick={() => {
+                    if (confirm) {
+                      send({ type: "stage-action", action: "clear" });
+                      setConfirm(false);
+                    } else setConfirm(true);
+                  }}
+                >
+                  {t(confirm ? "watch.confirmClear" : "watch.clear")}
+                </button>
+                {confirm && (
+                  <button onClick={() => setConfirm(false)}>
+                    {t("watch.cancel")}
+                  </button>
+                )}
+              </footer>
+            )}
+          </div>
+        ) : tab === "chat" ? (
+          chat && <WatchChat chat={chat} />
+        ) : (
+          <ul className="watch-members">
+            {labelParticipantNames(members).map((m) => (
+              <li key={m.peerId}>{m.label}</li>
+            ))}
+          </ul>
+        )}
+      </aside>
+      {open && (
+        <WatchLibrary
+          folder={folder}
+          account={account}
+          setAccount={(v) => {
+            setAccount(v);
+            if (!v && owner) send({ type: "stage-action", action: "unshare" });
+          }}
           owner={owner}
+          roomSize={queue.length}
           send={send}
-          chat={chat}
+          close={() => setOpen(false)}
         />
-      ) : (
-        <div className="sky-empty-screen"><span aria-hidden="true">✧</span><p>{t("stage.waiting")}</p></div>
       )}
     </section>
   );

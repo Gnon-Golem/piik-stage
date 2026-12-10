@@ -17,10 +17,12 @@ type pictureRoom struct {
 }
 
 type roomStage struct {
-	mode, main string
-	sources    []*pictureRoom
-	watch      *protocol.WatchState
-	updated    int64
+	mode, main  string
+	sources     []*pictureRoom
+	queue       []protocol.WatchItem
+	credentials map[string]string
+	watch       *protocol.WatchState
+	updated     int64
 }
 
 func (st *roomStage) source(peer string) *pictureRoom {
@@ -113,6 +115,7 @@ func (s *Server) sendPresentation(member *session) {
 	tickets := make(map[string]string)
 	if st := s.presentations[a.roomID]; st != nil {
 		msg.Mode = st.mode
+		msg.Queue = st.queue
 		for _, p := range st.sources {
 			id := p.room.RoomID
 			entry := protocol.StageSource{RoomID: id, PeerID: p.presenter, Role: protocol.RoleViewer, Ticket: member.pictureTickets[id]}
@@ -134,8 +137,12 @@ func (s *Server) sendPresentation(member *session) {
 		if st.watch != nil {
 			watch := *st.watch
 			if watch.Playing {
-				watch.Position += float64(max(0, s.now()-st.updated)) / 1000
+				watch.Position += float64(max(0, s.now()-st.updated)) / 1000 * st.watch.Rate
 			}
+			if member.mediaTicket == "" {
+				member.mediaTicket = opaqueID()
+			}
+			watch.MediaTicket = member.mediaTicket
 			msg.Watch = &watch
 		}
 	}
@@ -166,6 +173,8 @@ func (s *Server) handleStageAction(sess *session, a *authenticatedSession, m pro
 			}
 		}
 		if err == nil {
+			st.queue = nil
+			st.credentials = nil
 			st.mode = m.Value
 			st.watch = nil
 		}
@@ -190,19 +199,103 @@ func (s *Server) handleStageAction(sess *session, a *authenticatedSession, m pro
 		if p := st.source(a.peerID); p != nil {
 			err = s.removeSource(st, p)
 		}
+	case "enqueue":
+		if st.mode != "watch" {
+			return
+		}
+		if len(st.queue)+len(m.Items) > 100 {
+			s.sendError(sess, "FORBIDDEN", "Playlist limit is 100")
+			return
+		}
+		if st.credentials == nil {
+			st.credentials = make(map[string]string)
+		}
+		credential := m.Credential
+		if m.Value != "" {
+			parent := slices.IndexFunc(st.queue, func(i protocol.WatchItem) bool { return i.Folder && i.ID == m.Value })
+			if parent < 0 {
+				return
+			}
+			credential = st.credentials[m.Value]
+		}
+		for _, item := range m.Items {
+			item.ID = opaqueID()
+			item.Shared = credential != ""
+			if item.Shared {
+				st.credentials[item.ID] = credential
+			}
+			st.queue = append(st.queue, item)
+		}
+		if st.watch == nil {
+			for _, item := range st.queue {
+				if !item.Folder {
+					st.selectItem(item, s.now())
+					break
+				}
+			}
+		}
+	case "select", "remove":
+		idx := slices.IndexFunc(st.queue, func(i protocol.WatchItem) bool { return i.ID == m.Value })
+		if st.mode != "watch" || idx < 0 {
+			return
+		}
+		if m.Action == "select" {
+			if st.queue[idx].Folder {
+				return
+			}
+			st.selectItem(st.queue[idx], s.now())
+			st.watch.Playing = true
+		} else {
+			delete(st.credentials, m.Value)
+			st.queue = slices.Delete(st.queue, idx, idx+1)
+			if st.watch != nil && st.watch.Item == m.Value {
+				st.watch = nil
+				for i := range len(st.queue) {
+					item := st.queue[(idx+i)%len(st.queue)]
+					if !item.Folder {
+						st.selectItem(item, s.now())
+						break
+					}
+				}
+			}
+		}
+	case "unshare":
+		if st.mode != "watch" {
+			return
+		}
+		if st.watch != nil && st.credentials[st.watch.Item] != "" {
+			if st.watch.Playing {
+				st.watch.Position += float64(max(0, s.now()-st.updated)) / 1000 * st.watch.Rate
+			}
+			st.updated = s.now()
+			st.watch.Generation = opaqueID()
+		}
+		for i := range st.queue {
+			st.queue[i].Shared = false
+		}
+		st.credentials = nil
+	case "clear":
+		if st.mode != "watch" {
+			return
+		}
+		st.watch = nil
+		st.queue = nil
+		st.credentials = nil
 	case "source":
 		if st.mode != "watch" {
 			return
 		}
-		st.watch = &protocol.WatchState{URL: m.Value, Generation: opaqueID()}
+		st.watch = &protocol.WatchState{Rate: 1, URL: m.Value, Generation: opaqueID()}
 		st.updated = s.now()
-	case "play", "pause", "seek":
+	case "rate", "play", "pause", "seek":
 		if st.mode != "watch" || st.watch == nil || st.watch.Generation != m.Generation {
 			return
 		}
 		st.watch.Position = m.Position
 		st.updated = s.now()
-		if m.Action != "seek" {
+		if m.Action == "rate" {
+			st.watch.Rate = m.Rate
+		} else if m.Action != "seek" {
 			st.watch.Playing = m.Action == "play"
 		}
 	}
@@ -210,6 +303,31 @@ func (s *Server) handleStageAction(sess *session, a *authenticatedSession, m pro
 		s.sendError(sess, "SERVER_ERROR", "Picture room unavailable")
 	}
 	s.broadcastStage(a.roomID)
+}
+
+func (st *roomStage) selectItem(item protocol.WatchItem, now int64) {
+	st.watch = &protocol.WatchState{Rate: 1, URL: item.URL, Item: item.ID, Generation: opaqueID()}
+	st.updated = now
+}
+
+// CurrentWatchSource limits playback grants to the admitted member and current film.
+func (s *Server) CurrentWatchSource(ticket, generation string) (string, string, bool) {
+	if ticket == "" || generation == "" {
+		return "", "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for member := range s.sessions.All() {
+		a := member.authenticated
+		if member.mediaTicket != ticket || a == nil || member.revoked || !member.open() || !s.isCurrentSession(member) {
+			continue
+		}
+		st := s.presentations[a.roomID]
+		if st != nil && st.watch != nil && st.watch.Generation == generation {
+			return st.watch.URL, st.credentials[st.watch.Item], true
+		}
+	}
+	return "", "", false
 }
 
 func (s *Server) joinPicture(sess *session, req *authRequest, p *pictureRoom) bool {

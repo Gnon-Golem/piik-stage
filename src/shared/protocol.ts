@@ -1061,9 +1061,10 @@ export const clientMessageSchema = z.union([
     })
     .strict(),
   z.object({
-    type: z.literal("stage-action"), action: z.enum(["mode", "main", "publish", "withdraw", "source", "play", "pause", "seek"]),
+    type: z.literal("stage-action"), action: z.enum(["mode", "main", "publish", "withdraw", "source", "enqueue", "select", "remove", "clear","unshare","rate", "play", "pause", "seek"]),
+    items:z.array(z.object({url:z.string().max(8192), title:z.string().max(512),folder:z.boolean().optional()})).max(100).optional(), credential:z.string().max(512).optional(),
     value: z.string().max(8192).optional(), generation: opaqueIdSchema.optional(),
-    position: z.number().min(0).max(604800).optional(),
+    position: z.number().min(0).max(604800).optional(),rate:z.number().min(0.5).max(2).optional(),
   }).strict(),
   z.object({ type: z.literal("assign-presenter"), peerId: opaqueIdSchema }).strict(),
   z.object({ type: z.literal("abandon-room") }).strict(),
@@ -1317,7 +1318,8 @@ export const serverMessageSchema = z.union([
     mode: z.enum(["single","multi","watch"]).optional(),
     sources: z.array(z.object({peerId: opaqueIdSchema, roomId: roomCodeSchema,
       role: z.enum(["host","viewer"]), ticket: z.string()})).max(4).optional(),
-    watch: z.object({url:z.string(), generation:opaqueIdSchema, position:z.number(), playing:z.boolean()}).optional(),
+    queue:z.array(z.object({id:opaqueIdSchema,url:z.string(),title:z.string(),folder:z.boolean().optional(),shared:z.boolean().optional()})).max(100).optional(),
+    watch: z.object({rate:z.number().optional(),item:opaqueIdSchema.optional(),mediaTicket:z.string().optional(),url:z.string(), generation:opaqueIdSchema, position:z.number(), playing:z.boolean()}).optional(),
     peerId: opaqueIdSchema.optional(), roomId: roomCodeSchema.optional(),
     role: z.enum(["host", "viewer"]).optional(), ticket: z.string().optional(),
   }).strict(),

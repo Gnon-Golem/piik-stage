@@ -45,7 +45,7 @@ export function PresenterStage({
   const { t } = useCopy();
   if (state?.mode === "watch")
     return (
-      <WatchStage watch={state.watch} owner={owner} send={send} chat={chat} />
+      <WatchStage state={state} members={members} owner={owner} send={send} chat={chat} />
     );
   const sources = state?.sources ?? [];
   const multi = state?.mode === "multi";

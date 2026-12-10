@@ -38,6 +38,7 @@ type outbound struct {
 // guarded by Server.mu except conn, ctx, cancel, wake and readerDone, which
 // are immutable after accept.
 type session struct {
+	mediaTicket    string
 	pictureParent  *session
 	pictureTickets map[string]string
 	conn           *websocket.Conn

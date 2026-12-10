@@ -2,6 +2,7 @@ package signal
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
@@ -139,4 +140,57 @@ func TestStageModesShareMembershipAndClock(t *testing.T) {
 	}
 	host.sendJSON(map[string]any{"type": "send-room-interaction", "requestId": "stage_request_chat_12", "payload": map[string]any{"kind": "chat", "text": "still in room"}})
 	guest.next("room-interaction")
+}
+
+func TestSharedFilmCredentialFollowsActiveItem(t *testing.T) {
+	h := startHarness(t, harnessOptions{delegatedSharing: true})
+	host := openClient(t, h)
+	authenticate(t, host, h.room, protocol.RoleHost, "film-owner", 0, "", presenceOptions{roomOnly: true, roomSession: true})
+	host.next("presenter-state")
+	host.sendJSON(map[string]any{"type": "stage-action", "action": "mode", "value": "watch"})
+	host.next("presenter-state")
+	guest := openClient(t, h)
+	authenticate(t, guest, h.room, protocol.RoleViewer, "film-guest", 0, "", presenceOptions{})
+	guest.next("presenter-state")
+	const fixture = "test-only-account"
+	read := func(c *testClient) protocol.PresenterStateMessage {
+		t.Helper()
+		raw := c.next("presenter-state").raw
+		if strings.Contains(string(raw), fixture) {
+			t.Fatal("credential exposed in room state")
+		}
+		var state protocol.PresenterStateMessage
+		if err := json.Unmarshal(raw, &state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	const film = "https://www.bilibili.com/bangumi/play/ep2214940"
+	host.sendJSON(map[string]any{"type": "stage-action", "action": "enqueue", "credential": fixture, "items": []protocol.WatchItem{{Title: "Series", Folder: true, URL: "https://www.bilibili.com/bangumi/play/ss113506"}}})
+	folder := read(host).Queue[0]
+	read(guest)
+	host.sendJSON(map[string]any{"type": "stage-action", "action": "enqueue", "value": folder.ID, "items": []protocol.WatchItem{{Title: "Episode", URL: film}}})
+	hostState := read(host)
+	state := read(guest)
+	w := state.Watch
+	if !state.Queue[1].Shared || hostState.Watch.MediaTicket == w.MediaTicket {
+		t.Fatal("expected independent member grant")
+	}
+	if u, c, ok := h.server.CurrentWatchSource(w.MediaTicket, w.Generation); !ok || u != film || c != fixture {
+		t.Fatal("guest cannot use shared playback")
+	}
+	guest.sendJSON(map[string]any{"type": "stage-action", "action": "clear"})
+	guest.next("error")
+	host.sendJSON(map[string]any{"type": "stage-action", "action": "unshare"})
+	read(host)
+	revoked := read(guest)
+	if revoked.Queue[1].Shared {
+		t.Fatal("sharing survived disconnect")
+	}
+	if _, _, ok := h.server.CurrentWatchSource(w.MediaTicket, w.Generation); ok {
+		t.Fatal("retired media grant remained valid")
+	}
+	if _, c, ok := h.server.CurrentWatchSource(revoked.Watch.MediaTicket, revoked.Watch.Generation); !ok || c != "" {
+		t.Fatal("unexpected credential after revocation")
+	}
 }
