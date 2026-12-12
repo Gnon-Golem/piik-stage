@@ -1,3 +1,5 @@
+**[星空共赏 · SyncTV + Piik](planetarium/)** — Integrated rooms, multi-screen sharing, voice and remote control. See build instructions here.
+
 <p align="center"><img src="./docs/assets/brand-mark.svg" width="64" height="64" alt="Piik mascot"></p>
 <h1 align="center">Piik</h1>
 <p align="center"><strong>Share the good stuff.</strong><br>Private screen sharing for you and up to 20 friends.</p>

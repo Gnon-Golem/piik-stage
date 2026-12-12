@@ -1,0 +1,12 @@
+[Unit]
+Description=Planetarium SyncTV
+After=network-online.target postgresql@16-main.service
+Requires=postgresql@16-main.service
+[Service]
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=50
+ExecStart=/usr/bin/podman run --replace --pull=never --name planetarium-synctv --network podman --publish 127.0.0.1:18081:8080 --env-file /etc/planetarium/synctv.env --volume /var/lib/planetarium/synctv:/data --volume /var/run/postgresql:/var/run/postgresql:ro --memory=448m --pids-limit=256 --cap-drop=all --security-opt=no-new-privileges ghcr.io/synctv-org/synctv@sha256:1d068807a83ca355b82867fdb7227e3b811c633770792598d342801b93d7ed0e
+ExecStop=/usr/bin/podman stop --time 35 planetarium-synctv
+[Install]
+WantedBy=multi-user.target

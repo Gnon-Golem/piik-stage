@@ -1,0 +1,1610 @@
+diff --git a/internal/server/app/routes.go b/internal/server/app/routes.go
+index 4fd7e22..3c87edd 100644
+--- a/internal/server/app/routes.go
++++ b/internal/server/app/routes.go
+@@ -47,6 +47,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+ 		return
+ 	}
+ 	signaling := s.signaling.Load()
++	if request.URL.Path == "/piik/control" && s.config.DelegatedSharing {
++		signaling.SyncRoom(writer, request)
++		return
++	}
+ 	if isUpgradeRequest(request) {
+ 		// Signaling owns every upgrade, including rejection of invalid paths.
+ 		signaling.ServeHTTP(recorder, request)
+diff --git a/internal/server/signal/presenter.go b/internal/server/signal/presenter.go
+index 3a214c3..d5ac8b2 100644
+--- a/internal/server/signal/presenter.go
++++ b/internal/server/signal/presenter.go
+@@ -18,6 +18,8 @@ type pictureRoom struct {
+ 
+ type roomStage struct {
+ 	mode, main  string
++	alsoPrimary []string
++	freeView    bool
+ 	sources     []*pictureRoom
+ 	queue       []protocol.WatchItem
+ 	credentials map[string]string
+@@ -51,17 +53,28 @@ func (s *Server) addSource(parent, peer string, st *roomStage) error {
+ 	return nil
+ }
+ 
++// main remains the first selected presenter for single sharing and older clients.
++func (st *roomStage) unpin(peer string) {
++	st.alsoPrimary = slices.DeleteFunc(st.alsoPrimary, func(id string) bool { return id == peer })
++	if st.main != peer {
++		return
++	}
++	st.main = ""
++	if len(st.alsoPrimary) > 0 {
++		st.main = st.alsoPrimary[0]
++		st.alsoPrimary = st.alsoPrimary[1:]
++	}
++}
++
+ func (s *Server) removeSource(st *roomStage, p *pictureRoom) error {
+ 	if err := s.abandonRoom(p.room.RoomID); err != nil {
+ 		return err
+ 	}
+ 	delete(s.pictureRooms, p.room.RoomID)
+ 	st.sources = slices.DeleteFunc(st.sources, func(other *pictureRoom) bool { return p == other })
+-	if st.main == p.presenter {
+-		st.main = ""
+-		if len(st.sources) > 0 {
+-			st.main = st.sources[0].presenter
+-		}
++	st.unpin(p.presenter)
++	if st.main == "" && len(st.sources) > 0 {
++		st.main = st.sources[0].presenter
+ 	}
+ 	return nil
+ }
+@@ -331,6 +344,9 @@ func (s *Server) CurrentWatchSource(ticket, generation string) (string, string,
+ }
+ 
+ func (s *Server) joinPicture(sess *session, req *authRequest, p *pictureRoom) bool {
++	if s.joinSyncPicture(sess, req, p) {
++		return true
++	}
+ 	for member := range s.sessions.All() {
+ 		a := member.authenticated
+ 		if a == nil || a.roomID != p.parent || !member.open() || member.revoked || !s.isCurrentSession(member) || member.pictureTickets[p.room.RoomID] == "" {
+diff --git a/internal/server/signal/server.go b/internal/server/signal/server.go
+index 4127aa5..8c0cb68 100644
+--- a/internal/server/signal/server.go
++++ b/internal/server/signal/server.go
+@@ -148,6 +148,8 @@ type graceTimer struct {
+ 
+ // Server owns room signaling and serializes its effects.
+ type Server struct {
++	syncMembers   map[*syncMember]bool
++	syncVoices    map[*syncVoicePeer]bool
+ 	presentations map[string]*roomStage
+ 	pictureRooms  map[string]*pictureRoom
+ 	// ponytail: global lock, per-room locks if throughput matters
+@@ -1414,6 +1416,11 @@ func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authen
+ 			s.router.resetSenderQuality(routeParticipant(sess, authenticated))
+ 		}
+ 	case protocol.SetDisplayNameMessage:
++		// A delegated picture's identity belongs to its parent, including
++		// the name shown when a viewer asks for remote input.
++		if sess.pictureParent != nil {
++			return
++		}
+ 		if authenticated.role == protocol.RoleHost && !authenticated.viewerPresence {
+ 			s.sendError(sess, "FORBIDDEN", "Display names require the Web presence capability")
+ 			return
+diff --git a/internal/server/signal/synctv.go b/internal/server/signal/synctv.go
+new file mode 100644
+index 0000000..431628e
+--- /dev/null
++++ b/internal/server/signal/synctv.go
+@@ -0,0 +1,445 @@
++// SyncTV owns room admission and continuously supplies the member's effective
++// role. Only the temporary screen feeds and their connection tickets live here.
++package signal
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
++	"github.com/coder/websocket"
++	"github.com/coder/websocket/wsjson"
++)
++
++var syncRoomID = regexp.MustCompile("^room_[A-Za-z0-9]{1,58}$")
++var syncConnections = make(chan struct{}, 128)
++
++type syncMember struct {
++	room, peer, name string
++	owner, canShare  bool
++	identity         *session
++	changed          chan struct{}
++	tickets          map[string]string
++}
++
++type memberSnapshot struct {
++	RoomID      string          `json:"roomId"`
++	UserID      string          `json:"userId"`
++	Username    string          `json:"username"`
++	Role        json.RawMessage `json:"role"`
++	Permissions json.RawMessage `json:"permissions"`
++}
++
++func (s *Server) SyncRoom(w http.ResponseWriter, r *http.Request) {
++	upstream := os.Getenv("SYNCTV_ROOM_WS")
++	if upstream == "" {
++		http.NotFound(w, r)
++		return
++	}
++	if _, ok := s.allowedOrigins[r.Header.Get("Origin")]; !ok {
++		http.Error(w, "Invalid origin", 403)
++		return
++	}
++	select {
++	case syncConnections <- struct{}{}:
++		defer func() { <-syncConnections }()
++	default:
++		http.Error(w, "Busy", 503)
++		return
++	}
++	browser, e := websocket.Accept(w, r, nil)
++	if e != nil {
++		return
++	}
++	defer browser.CloseNow()
++	browser.SetReadLimit(4096)
++	ctx, cancel := context.WithCancel(r.Context())
++	defer cancel()
++	deadline, done := context.WithTimeout(ctx, 10*time.Second)
++	var hello struct {
++		Room, Ticket string
++		Voice        bool
++	}
++	e = wsjson.Read(deadline, browser, &hello)
++	if e != nil || !syncRoomID.MatchString(hello.Room) || hello.Ticket == "" {
++		done()
++		return
++	}
++	uri := upstream + "/ws/rooms/" + hello.Room + "?" + url.Values{"ticket": {hello.Ticket}, "format": {"json"}}.Encode()
++	authority, _, e := websocket.Dial(deadline, uri, nil)
++	if e != nil {
++		done()
++		return
++	}
++	defer authority.CloseNow()
++	if hello.Voice {
++		done()
++		s.syncVoice(ctx, browser, authority, hello.Room)
++		return
++	}
++	e = wsjson.Write(deadline, authority, map[string]any{"observeResource": map[string]any{"observeId": "stage_member", "deliveryMode": 2, "selfRoomMember": map[string]any{}}})
++	done()
++	if e != nil {
++		return
++	}
++	member := &syncMember{room: hello.Room, peer: opaqueID(), identity: &session{}, changed: make(chan struct{}, 1), tickets: make(map[string]string)}
++	defer func() { s.mu.Lock(); defer s.mu.Unlock(); s.removeSyncMember(member) }()
++	go func() {
++		defer cancel()
++		for {
++			var msg struct {
++				ResourceEvent struct {
++					ObserveID string          `json:"observeId"`
++					Member    *memberSnapshot `json:"selfRoomMember"`
++				} `json:"resourceEvent"`
++				Error, ResourceObserveError, Termination json.RawMessage
++			}
++			if wsjson.Read(ctx, authority, &msg) != nil || msg.Error != nil || msg.ResourceObserveError != nil || msg.Termination != nil {
++				return
++			}
++			m := msg.ResourceEvent.Member
++			if m == nil {
++				continue
++			}
++			if m.RoomID != member.room || m.UserID == "" || msg.ResourceEvent.ObserveID != "stage_member" {
++				return
++			}
++			s.mu.Lock()
++			if ctx.Err() != nil {
++				s.mu.Unlock()
++				return
++			}
++			if s.syncMembers == nil {
++				s.syncMembers = make(map[*syncMember]bool)
++			}
++			s.syncMembers[member] = true
++			if s.presentations[member.room] == nil {
++				s.presentations[member.room] = &roomStage{mode: savedRoomMode(member.room), freeView: readStagePreference(member.room+".free-view") == "on"}
++			}
++			member.name = m.Username
++			member.owner = string(m.Role) == "1" || string(m.Role) == `"ROOM_MEMBER_ROLE_CREATOR"`
++			bits, _ := strconv.ParseUint(strings.Trim(string(m.Permissions), "\""), 10, 64)
++			// SyncTV RoomEffectivePermissions.useP2pMedia, returned by SelfRoomMember.
++			member.canShare = member.owner || bits&(1<<20) != 0
++			st := s.presentations[member.room]
++			if member.owner && st.mode == "single" && st.main == "" {
++				if err := s.addSource(member.room, member.peer, st); err != nil {
++					s.mu.Unlock()
++					return
++				}
++			}
++			if !member.canShare {
++				if p := s.presentations[member.room].source(member.peer); p != nil {
++					_ = s.removeSource(s.presentations[member.room], p)
++				}
++			}
++			s.notifySyncRoom(member.room)
++			s.mu.Unlock()
++		}
++	}()
++	go func() {
++		defer cancel()
++		for {
++			var cmd struct{ Action, Value string }
++			if wsjson.Read(ctx, browser, &cmd) != nil {
++				return
++			}
++			s.mu.Lock()
++			err := s.syncAction(member, cmd.Action, cmd.Value)
++			s.mu.Unlock()
++			if err != nil {
++				if wsjson.Write(ctx, browser, map[string]string{"error": err.Error()}) != nil {
++					return
++				}
++			}
++		}
++	}()
++	heartbeat := time.NewTicker(12 * time.Second)
++	defer heartbeat.Stop()
++	// No goroutine may install a member after cleanup (e.g. a pending snapshot).
++	defer cancel()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-heartbeat.C:
++			if wsjson.Write(ctx, authority, map[string]any{"heartbeat": map[string]string{"timestamp": strconv.FormatInt(time.Now().UnixMilli(), 10)}}) != nil {
++				return
++			}
++		case <-member.changed:
++			s.mu.Lock()
++			snapshot := s.syncSnapshot(member)
++			s.mu.Unlock()
++			writeCtx, end := context.WithTimeout(ctx, 5*time.Second)
++			err := wsjson.Write(writeCtx, browser, snapshot)
++			end()
++			if err != nil {
++				return
++			}
++		}
++	}
++}
++
++// Room preferences survive a restart. Presenter IDs and grants are ephemeral.
++func readStagePreference(key string) string {
++	dir := os.Getenv("SYNCTV_MODE_DIR")
++	if dir == "" {
++		return ""
++	}
++	data, _ := os.ReadFile(filepath.Join(dir, key))
++	return string(data)
++}
++
++func savedRoomMode(room string) string {
++	mode := readStagePreference(room)
++	if mode == "single" || mode == "multi" {
++		return mode
++	}
++	return "watch"
++}
++
++func writeStagePreference(key, value string) error {
++	dir := os.Getenv("SYNCTV_MODE_DIR")
++	if dir == "" {
++		return nil
++	}
++	path := filepath.Join(dir, key)
++	if value == "" {
++		err := os.Remove(path)
++		if os.IsNotExist(err) {
++			return nil
++		}
++		return err
++	}
++	if err := os.WriteFile(path+".new", []byte(value), 0600); err != nil {
++		return err
++	}
++	return os.Rename(path+".new", path)
++}
++
++func (s *Server) notifySyncRoom(room string) {
++	for m := range s.syncMembers {
++		if m.room == room {
++			select {
++			case m.changed <- struct{}{}:
++			default:
++			}
++		}
++	}
++}
++
++func (s *Server) removeSyncMember(m *syncMember) {
++	if !s.syncMembers[m] {
++		return
++	}
++	delete(s.syncMembers, m)
++	for child := range s.sessions.All() {
++		if child.pictureParent == m.identity {
++			child.close(websocket.StatusPolicyViolation, "Room membership ended")
++		}
++	}
++	st := s.presentations[m.room]
++	if p := st.source(m.peer); p != nil {
++		_ = s.removeSource(st, p)
++	}
++	for other := range s.syncMembers {
++		if other.room == m.room {
++			s.notifySyncRoom(m.room)
++			return
++		}
++	}
++	s.clearStage(m.room)
++}
++
++func (s *Server) syncAction(m *syncMember, action, value string) error {
++	denied := errors.New("当前房间权限或模式不允许此操作")
++	if !s.syncMembers[m] {
++		return denied
++	}
++	st := s.presentations[m.room]
++	switch action {
++	case "mode":
++		if !m.owner {
++			return denied
++		}
++		switch value {
++		case "single":
++			peer := st.main
++			if peer == "" {
++				peer = m.peer
++			}
++			if err := s.addSource(m.room, peer, st); err != nil {
++				return err
++			}
++			if err := s.keepSource(st, peer); err != nil {
++				return err
++			}
++		case "multi":
++		case "watch":
++			if err := s.keepSource(st, ""); err != nil {
++				return err
++			}
++		default:
++			return denied
++		}
++		st.mode = value
++		savedMode := value
++		if savedMode == "watch" {
++			savedMode = ""
++		}
++		if err := writeStagePreference(m.room, savedMode); err != nil {
++			s.notifySyncRoom(m.room)
++			return errors.New("房间模式暂时无法保存")
++		}
++	case "appoint":
++		if !m.owner || st.mode != "single" {
++			return denied
++		}
++		var found bool
++		for p := range s.syncMembers {
++			if p.room == m.room && p.peer == value && p.canShare {
++				found = true
++				break
++			}
++		}
++		if !found {
++			return denied
++		}
++		if err := s.addSource(m.room, value, st); err != nil {
++			return err
++		}
++		if err := s.keepSource(st, value); err != nil {
++			return err
++		}
++	case "publish":
++		if !m.canShare || st.mode != "multi" {
++			return denied
++		}
++		if st.source(m.peer) == nil && len(st.sources) >= 4 {
++			return errors.New("最多同时共享四个窗口")
++		}
++		if err := s.addSource(m.room, m.peer, st); err != nil {
++			return err
++		}
++	case "withdraw":
++		if st.mode != "multi" {
++			return denied
++		}
++		if p := st.source(m.peer); p != nil {
++			if err := s.removeSource(st, p); err != nil {
++				return err
++			}
++		}
++	case "viewPolicy":
++		if !m.owner || st.mode != "multi" || (value != "room" && value != "personal") {
++			return denied
++		}
++		setting := ""
++		if value == "personal" {
++			setting = "on"
++		}
++		if err := writeStagePreference(m.room+".free-view", setting); err != nil {
++			return errors.New("主画面设置暂时无法保存")
++		}
++		st.freeView = value == "personal"
++	case "main", "addMain", "removeMain":
++		if !m.owner || st.mode != "multi" || st.freeView || st.source(value) == nil {
++			return denied
++		}
++		switch action {
++		case "main": // Older clients replace the selection with one presenter.
++			st.main = value
++			st.alsoPrimary = nil
++		case "addMain":
++			if st.main != value && !slices.Contains(st.alsoPrimary, value) {
++				st.alsoPrimary = append(st.alsoPrimary, value)
++			}
++		case "removeMain":
++			if value == st.main && len(st.alsoPrimary) == 0 {
++				return errors.New("请至少保留一个主画面")
++			}
++			st.unpin(value)
++		}
++	default:
++		return denied
++	}
++	s.notifySyncRoom(m.room)
++	return nil
++}
++
++func (s *Server) syncSnapshot(m *syncMember) any {
++	st := s.presentations[m.room]
++	people := []map[string]string{}
++	for p := range s.syncMembers {
++		if p.room == m.room && p.canShare && (m.owner || st.source(p.peer) != nil || p == m) {
++			people = append(people, map[string]string{"peerId": p.peer, "name": p.name})
++		}
++	}
++	sort.Slice(people, func(i, j int) bool { return people[i]["peerId"] < people[j]["peerId"] })
++	sources := []protocol.StageSource{}
++	tickets := map[string]string{}
++	for _, p := range st.sources {
++		id := p.room.RoomID
++		t := m.tickets[id]
++		role := protocol.RoleViewer
++		if p.presenter == m.peer {
++			role = protocol.RoleHost
++		}
++		if t == "" {
++			t = opaqueID()
++			if role == protocol.RoleHost {
++				t += opaqueID()
++			}
++		}
++		tickets[id] = t
++		sources = append(sources, protocol.StageSource{PeerID: p.presenter, RoomID: id, Role: role, Ticket: t})
++	}
++	m.tickets = tickets
++	primary := []string{}
++	if st.main != "" {
++		primary = append(primary, st.main)
++		primary = append(primary, st.alsoPrimary...)
++	}
++	return map[string]any{"mainPeers": primary, "freeView": st.freeView, "mode": st.mode, "self": m.peer, "owner": m.owner, "canShare": m.canShare, "main": st.main, "people": people, "sources": sources}
++}
++
++func (s *Server) joinSyncPicture(sess *session, req *authRequest, p *pictureRoom) bool {
++	for m := range s.syncMembers {
++		ticket := m.tickets[p.room.RoomID]
++		if m.room != p.parent || ticket == "" {
++			continue
++		}
++		if req.role == protocol.RoleHost {
++			if m.peer != p.presenter || req.token != ticket {
++				continue
++			}
++			req.token = p.room.HostToken
++		} else {
++			if m.peer == p.presenter || req.viewerGrant != ticket {
++				continue
++			}
++			req.viewerGrant = p.room.ViewerGrant
++		}
++		req.clientID = m.peer
++		name, valid := protocol.NormalizeDisplayName(m.name)
++		if !valid {
++			// A long SyncTV name must not invalidate the whole presence list.
++			name = "成员 · " + m.peer[:8]
++		}
++		req.displayName = &name
++		sess.pictureParent = m.identity
++		return true
++	}
++	return false
++}
+diff --git a/internal/server/signal/synctv_test.go b/internal/server/signal/synctv_test.go
+new file mode 100644
+index 0000000..8957851
+--- /dev/null
++++ b/internal/server/signal/synctv_test.go
+@@ -0,0 +1,225 @@
++package signal
++
++import (
++	"encoding/json"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
++	"github.com/TNTcraftHIM/Piik/internal/server/room"
++)
++
++func TestSyncRoomDelegationAndRevocation(t *testing.T) {
++	t.Setenv("SYNCTV_MODE_DIR", t.TempDir())
++	h := startHarness(t, harnessOptions{delegatedSharing: true})
++	s := h.server
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	const room = "room_QA"
++	owner := &syncMember{room: room, peer: opaqueID(), owner: true, canShare: true, identity: &session{}, changed: make(chan struct{}, 1)}
++	viewer := &syncMember{room: room, peer: opaqueID(), canShare: true, identity: &session{}, changed: make(chan struct{}, 1)}
++	s.syncMembers = map[*syncMember]bool{owner: true, viewer: true}
++	st := &roomStage{mode: "watch"}
++	s.presentations[room] = st
++	if s.syncAction(viewer, "mode", "multi") == nil {
++		t.Fatal("ordinary member changed room mode")
++	}
++	if err := s.syncAction(owner, "mode", "multi"); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.syncAction(viewer, "publish", ""); err != nil {
++		t.Fatal(err)
++	}
++	s.syncSnapshot(owner)
++	s.syncSnapshot(viewer)
++	picture := st.source(viewer.peer)
++	ticket := viewer.tickets[picture.room.RoomID]
++	request := authRequest{role: protocol.RoleHost, token: ticket}
++	if !s.joinSyncPicture(&session{}, &request, picture) || request.clientID != viewer.peer {
++		t.Fatal("presenter did not receive personal media authority")
++	}
++	request = authRequest{role: protocol.RoleHost, token: owner.tickets[picture.room.RoomID]}
++	if s.joinSyncPicture(&session{}, &request, picture) {
++		t.Fatal("viewer ticket acquired presenter role")
++	}
++	s.removeSyncMember(viewer)
++	request = authRequest{role: protocol.RoleHost, token: ticket}
++	if st.source(viewer.peer) != nil || s.joinSyncPicture(&session{}, &request, picture) {
++		t.Fatal("departed member retained media authority")
++	}
++	s.removeSyncMember(owner)
++	if s.presentations[room] != nil || savedRoomMode(room) != "multi" {
++		t.Fatal("empty room did not retire live state and keep mode")
++	}
++}
++
++func TestSyncMultiplePrimaryAndViewPolicy(t *testing.T) {
++	t.Setenv("SYNCTV_MODE_DIR", t.TempDir())
++	s := startHarness(t, harnessOptions{delegatedSharing: true}).server
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	const room = "room_Multi"
++	st := &roomStage{mode: "multi"}
++	s.presentations[room] = st
++	host := &syncMember{room: room, peer: "host", owner: true, canShare: true}
++	guest := &syncMember{room: room, peer: "guest", canShare: true}
++	third := &syncMember{room: room, peer: "third", canShare: true}
++	s.syncMembers = map[*syncMember]bool{host: true, guest: true, third: true}
++	act := func(m *syncMember, action, value string) {
++		t.Helper()
++		if err := s.syncAction(m, action, value); err != nil {
++			t.Fatalf("%s: %v", action, err)
++		}
++	}
++	check := func(want ...string) {
++		t.Helper()
++		got := s.syncSnapshot(guest).(map[string]any)["mainPeers"].([]string)
++		if !slices.Equal(got, want) {
++			t.Fatalf("primary windows: got %v, want %v", got, want)
++		}
++	}
++	for _, member := range []*syncMember{host, guest, third} {
++		act(member, "publish", "")
++	}
++	act(host, "addMain", third.peer)
++	act(host, "addMain", third.peer)
++	check("host", "third")
++	if s.syncAction(guest, "addMain", guest.peer) == nil || s.syncAction(guest, "viewPolicy", "personal") == nil {
++		t.Fatal("a viewer changed room-wide settings")
++	}
++	act(host, "viewPolicy", "personal")
++	if readStagePreference(room+".free-view") != "on" || s.syncSnapshot(guest).(map[string]any)["freeView"] != true {
++		t.Fatal("personal policy did not persist and reach the viewer")
++	}
++	if s.syncAction(host, "main", guest.peer) == nil {
++		t.Fatal("personal selection modified the room default")
++	}
++	act(host, "viewPolicy", "room")
++	if readStagePreference(room+".free-view") != "" {
++		t.Fatal("room policy was not restored")
++	}
++	act(host, "withdraw", "")
++	check("third") // The unselected guest must not displace a remaining pinned window.
++	act(host, "addMain", guest.peer)
++	act(host, "removeMain", third.peer)
++	check("guest")
++	if s.syncAction(host, "removeMain", guest.peer) == nil {
++		t.Fatal("removed the last primary window")
++	}
++	act(guest, "withdraw", "")
++	check("third")
++	act(host, "mode", "watch")
++	check()
++}
++
++func TestSyncRemoteIdentityAndSourceIsolation(t *testing.T) {
++	t.Setenv("SYNCTV_MODE_DIR", t.TempDir())
++	s := startHarness(t, harnessOptions{delegatedSharing: true}).server
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	const room = "room_Remote"
++	st := &roomStage{mode: "multi"}
++	s.presentations[room] = st
++	member := func(name string) *syncMember {
++		return &syncMember{room: room, name: name, peer: opaqueID(), canShare: true, identity: &session{}}
++	}
++	a, b, viewer := member("一号"), member("二号"), member("小星")
++	s.syncMembers = map[*syncMember]bool{a: true, b: true, viewer: true}
++	for _, m := range []*syncMember{a, b} {
++		if err := s.syncAction(m, "publish", ""); err != nil {
++			t.Fatal(err)
++		}
++	}
++	s.syncSnapshot(viewer)
++	first, second := st.source(a.peer), st.source(b.peer)
++	alias := "另一个名字"
++	req := authRequest{role: protocol.RoleViewer, viewerGrant: viewer.tickets[first.room.RoomID], displayName: &alias}
++	if s.joinSyncPicture(&session{}, &req, second) {
++		t.Fatal("ticket crossed picture boundaries")
++	}
++	child := &session{}
++	if !s.joinSyncPicture(child, &req, first) || *req.displayName != viewer.name || child.pictureParent != viewer.identity {
++		t.Fatal("missing SyncTV identity")
++	}
++	actor := &authenticatedSession{role: protocol.RoleViewer, displayName: req.displayName}
++	s.handleAuthenticatedMessage(child, actor, protocol.SetDisplayNameMessage{DisplayName: protocol.DisplayName(alias)})
++	if *actor.displayName != viewer.name {
++		t.Fatal("local alias replaced request identity")
++	}
++	if err := s.syncAction(a, "withdraw", ""); err != nil {
++		t.Fatal(err)
++	}
++	s.syncSnapshot(viewer)
++	if viewer.tickets[first.room.RoomID] != "" || viewer.tickets[second.room.RoomID] == "" {
++		t.Fatal("withdrawal did not retire exactly one picture")
++	}
++	s.removeSyncMember(viewer)
++	req = authRequest{role: protocol.RoleViewer, viewerGrant: viewer.tickets[second.room.RoomID]}
++	if s.joinSyncPicture(&session{}, &req, second) {
++		t.Fatal("departed viewer retained access")
++	}
++	s.removeSyncMember(a)
++	s.removeSyncMember(b)
++}
++
++// Exercise real picture sockets, including the link from the displayed name
++// through the peer ID to the native input endpoint and its withdrawal.
++func TestSyncRemotePeerLeavesWithRoomMembership(t *testing.T) {
++	t.Setenv("SYNCTV_MODE_DIR", t.TempDir())
++	h := startHarness(t, harnessOptions{delegatedSharing: true})
++	s := h.server
++	host := &syncMember{room: "room_Share", name: "共享者", peer: opaqueID(), canShare: true, identity: &session{}}
++	viewer := &syncMember{room: host.room, name: "小星", peer: opaqueID(), identity: &session{}}
++	var media room.CreatedRoom
++	func() {
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		st := &roomStage{mode: "multi"}
++		s.presentations[host.room] = st
++		s.syncMembers = map[*syncMember]bool{host: true, viewer: true}
++		if err := s.syncAction(host, "publish", ""); err != nil {
++			t.Fatal(err)
++		}
++		s.syncSnapshot(host)
++		s.syncSnapshot(viewer)
++		media.RoomID = st.sources[0].room.RoomID
++		media.HostToken = host.tickets[media.RoomID]
++		media.ViewerGrant = viewer.tickets[media.RoomID]
++	}()
++	pub, sub := openClient(t, h), openClient(t, h)
++	authenticate(t, pub, media, protocol.RoleHost, "remote_publisher", -1, "remote_generation_12345", presenceOptions{viewerPresence: true, displayName: "local"})
++	pub.sendJSON(map[string]any{"type": "subscribe-remote-input"})
++	pub.next("remote-input-peers")
++	who := authenticate(t, sub, media, protocol.RoleViewer, "remote_viewer", -1, "", presenceOptions{displayName: "local"})
++	sub.sendJSON(map[string]any{"type": "set-display-name", "displayName": "other"})
++	sub.sendJSON(map[string]any{"type": "subscribe-remote-input", "endpointId": strings.Repeat("1", 32), "secret": strings.Repeat("2", 64)})
++	for {
++		var names protocol.ViewerPresenceMessage
++		if err := json.Unmarshal(pub.next("viewer-presence").raw, &names); err != nil {
++			t.Fatal(err)
++		}
++		if len(names.Viewers) < 2 {
++			continue
++		}
++		if names.Viewers[1].PeerID != who.PeerID || string(names.Viewers[1].DisplayName) != viewer.name {
++			t.Fatal("viewer presence not tied to room name")
++		}
++		break
++	}
++	check := func(want int) {
++		t.Helper()
++		var event protocol.RemoteInputPeersMessage
++		if err := json.Unmarshal(pub.next("remote-input-peers").raw, &event); err != nil {
++			t.Fatal(err)
++		}
++		if len(event.Peers) != want || want > 0 && event.Peers[0].PeerID != who.PeerID {
++			t.Fatalf("unexpected input membership: %d", len(event.Peers))
++		}
++	}
++	check(1)
++	s.mu.Lock()
++	s.removeSyncMember(viewer)
++	s.mu.Unlock()
++	check(0)
++}
+diff --git a/internal/server/signal/synctv_voice.go b/internal/server/signal/synctv_voice.go
+new file mode 100644
+index 0000000..bc191a6
+--- /dev/null
++++ b/internal/server/signal/synctv_voice.go
+@@ -0,0 +1,258 @@
++package signal
++
++import (
++	"context"
++	"encoding/json"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
++	"github.com/TNTcraftHIM/Piik/internal/server/sfu"
++	"github.com/coder/websocket"
++	"github.com/coder/websocket/wsjson"
++)
++
++// A voice lease is independent from screen grants. Only SyncTV can admit
++// the user. No SDP, ICE or client commands are forwarded to its mesh.
++type syncVoicePeer struct {
++	room, id, session, connection, pub string
++	revision                           protocol.Int
++	out                                chan any
++	cancel                             context.CancelFunc
++}
++
++func (p *syncVoicePeer) send(v any) {
++	select {
++	case p.out <- v:
++	default:
++		p.cancel()
++	}
++}
++
++func (s *Server) syncVoice(parent context.Context, browser, authority *websocket.Conn, room string) {
++	ctx, cancel := context.WithCancel(parent)
++	defer cancel()
++	if s.voiceRuntime() == nil {
++		return
++	}
++	browser.SetReadLimit(128 << 10)
++	authority.SetReadLimit(1 << 20)
++	p := &syncVoicePeer{room: "voice:" + room, id: opaqueID(), session: opaqueID(), connection: opaqueID(), out: make(chan any, 64), cancel: cancel}
++	deadline, done := context.WithTimeout(ctx, 8*time.Second)
++	defer done()
++	if wsjson.Write(deadline, authority, map[string]any{"webrtc": map[string]any{"voiceJoin": map[string]string{"clientOperationId": p.session}}}) != nil {
++		return
++	}
++	for _, kind := range []string{"selfRoomMember", "roomSettings"} {
++		if wsjson.Write(deadline, authority, map[string]any{"observeResource": map[string]any{"observeId": "voice_" + kind, "deliveryMode": 2, kind: map[string]any{}}}) != nil {
++			return
++		}
++	}
++	admitted := make(chan struct{})
++	go func() {
++		defer cancel()
++		member, enabled, sent := false, false, false
++		for {
++			var msg struct {
++				ResourceEvent struct {
++					ObserveID      string
++					SelfRoomMember *memberSnapshot
++					RoomSettings   *struct {
++						Settings struct{ VoiceChatEnabled bool }
++					}
++				}
++				Error, ResourceObserveError, Termination json.RawMessage
++			}
++			if wsjson.Read(ctx, authority, &msg) != nil || msg.Error != nil || msg.ResourceObserveError != nil || msg.Termination != nil {
++				return
++			}
++			r := msg.ResourceEvent
++			switch r.ObserveID {
++			case "voice_selfRoomMember":
++				m := r.SelfRoomMember
++				if m == nil || m.RoomID != room || m.UserID == "" {
++					return
++				}
++				bits, _ := strconv.ParseUint(strings.Trim(string(m.Permissions), "\""), 10, 64)
++				if string(m.Role) != "1" && string(m.Role) != `"ROOM_MEMBER_ROLE_CREATOR"` && bits&(1<<5) == 0 {
++					return
++				}
++				member = true
++			case "voice_roomSettings":
++				if r.RoomSettings == nil || !r.RoomSettings.Settings.VoiceChatEnabled {
++					return
++				}
++				enabled = true
++			}
++			if member && enabled && !sent {
++				close(admitted)
++				sent = true
++			}
++		}
++	}()
++	select {
++	case <-deadline.Done():
++		return
++	case <-admitted:
++	}
++	done()
++	s.mu.Lock()
++	if s.syncVoices == nil {
++		s.syncVoices = make(map[*syncVoicePeer]bool)
++	}
++	s.syncVoices[p] = true
++	p.send(map[string]string{"type": "ready", "peerId": p.id})
++	s.planSyncVoice(p.room)
++	s.mu.Unlock()
++	defer func() {
++		s.mu.Lock()
++		delete(s.syncVoices, p)
++		closeMedia := s.voiceRuntime().CloseVoice(p.room, p.id, p.session, p.connection)
++		s.planSyncVoice(p.room)
++		s.mu.Unlock()
++		if closeMedia != nil {
++			_ = closeMedia()
++		}
++	}()
++	go func() {
++		defer cancel()
++		for {
++			_, data, err := browser.Read(ctx)
++			if err != nil {
++				return
++			}
++			message, err := protocol.DecodeClientMessage(data)
++			if err != nil {
++				return
++			}
++			switch m := message.(type) {
++			case protocol.RoomVoiceCommandMessage:
++				s.mu.Lock()
++				if s.syncVoices[p] && ctx.Err() == nil {
++					if m.Command.Action == "publish" && p.pub == "" {
++						p.pub = opaqueID()
++						s.planSyncVoice(p.room)
++					} else if m.Command.Action == "unpublish" && p.pub != "" && p.pub == m.Command.PublicationID {
++						p.pub = ""
++						s.planSyncVoice(p.room)
++					}
++				}
++				s.mu.Unlock()
++			case protocol.RoomVoiceSignalMessage:
++				var signal sfu.VoiceSignal
++				s.mu.Lock()
++				current := m.ConnectionID == p.connection
++				s.mu.Unlock()
++				if !current {
++					continue
++				}
++				if json.Unmarshal(data, &signal) != nil {
++					return
++				}
++				if s.voiceRuntime().SignalVoice(p.room, p.id, p.session, m.ConnectionID, signal) != nil {
++					s.mu.Lock()
++					current = m.ConnectionID == p.connection
++					s.mu.Unlock()
++					if current {
++						return
++					}
++				}
++			case protocol.RoomVoiceTransportMessage:
++				if m.State == "failed" {
++					return
++				}
++			default:
++				return
++			}
++		}
++	}()
++	tick := time.NewTicker(12 * time.Second)
++	defer tick.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case v := <-p.out:
++			if wsjson.Write(ctx, browser, v) != nil {
++				return
++			}
++		case <-tick.C:
++			if wsjson.Write(ctx, authority, map[string]any{"heartbeat": map[string]string{"timestamp": strconv.FormatInt(time.Now().UnixMilli(), 10)}}) != nil {
++				return
++			}
++		}
++	}
++}
++
++// Under s.mu, commit the authorized set before scheduling SDP work.
++func (s *Server) planSyncVoice(room string) {
++	members := []protocol.VoiceMember{}
++	pubs := []protocol.VoicePublication{}
++	for p := range s.syncVoices {
++		if p.room != room {
++			continue
++		}
++		members = append(members, protocol.VoiceMember{PeerID: p.id, Connected: true, Joined: true, Upstream: protocol.SfuUpstream(), PublicationID: p.pub})
++		if p.pub != "" {
++			pubs = append(pubs, protocol.VoicePublication{ID: p.pub, PeerID: p.id})
++		}
++	}
++	for p := range s.syncVoices {
++		if p.room != room {
++			continue
++		}
++		p.revision++
++		state := protocol.RoomVoiceStateMessage{Type: "room-voice-state", Revision: p.revision, Enabled: true, Bitrate: 64000, Members: members, Publications: pubs, Connections: []protocol.VoiceConnection{}, Unavailable: []string{}}
++		plan := sfu.VoiceConnectionPlan{RoomID: room, PeerID: p.id, SessionID: p.session, ConnectionID: p.connection}
++		edge := protocol.VoiceConnection{ConnectionID: p.connection, ChildPeerID: p.id, Transport: "sfu", Revision: p.revision, Send: []string{}, Receive: []string{}}
++		for _, pub := range pubs {
++			item := sfu.VoicePublication{ID: pub.ID, PeerID: pub.PeerID}
++			if pub.PeerID == p.id {
++				plan.Publish = append(plan.Publish, item)
++				edge.Send = append(edge.Send, pub.ID)
++			} else {
++				plan.Subscribe = append(plan.Subscribe, item)
++				edge.Receive = append(edge.Receive, pub.ID)
++			}
++		}
++		if len(pubs) == 0 {
++			p.send(state)
++			if closeMedia := s.voiceRuntime().CloseVoice(room, p.id, p.session, p.connection); closeMedia != nil {
++				go closeMedia()
++			}
++			p.connection = opaqueID()
++			continue
++		}
++		state.Connections = append(state.Connections, edge)
++		connection := p.connection
++		work, err := s.voiceRuntime().ConfigureVoice(plan, func(e sfu.VoiceMediaEvent) {
++			if e.Description != nil || e.Candidate != nil {
++				msg := map[string]any{"type": "room-voice-signal", "connectionId": connection}
++				if e.Description != nil {
++					msg["description"] = e.Description
++				}
++				if e.Candidate != nil {
++					msg["candidate"] = e.Candidate
++				}
++				p.send(msg)
++			}
++		})
++		if err != nil {
++			p.cancel()
++			continue
++		}
++		p.send(state)
++		if work != nil {
++			go func() {
++				if work() != nil {
++					s.mu.Lock()
++					if p.connection == connection && s.syncVoices[p] {
++						p.cancel()
++					}
++					s.mu.Unlock()
++				}
++			}()
++		}
++	}
++}
+diff --git a/picture.html b/picture.html
+new file mode 100644
+index 0000000..321cc72
+--- /dev/null
++++ b/picture.html
+@@ -0,0 +1 @@
++<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Piik · 共享画面</title><style>body{margin:0}.lr-room{max-width:100%;padding:4px!important}</style></head><body><div id="root"></div><script type="module" src="/src/client/synctv-picture.tsx"></script></body></html>
+diff --git a/src/client/components/living/AppConnectionButton.tsx b/src/client/components/living/AppConnectionButton.tsx
+index 009b24e..17fe66d 100644
+--- a/src/client/components/living/AppConnectionButton.tsx
++++ b/src/client/components/living/AppConnectionButton.tsx
+@@ -14,6 +14,7 @@ import { useReleaseUpdate } from "../../lib/use-release-update";
+ import { AppReleaseNotice } from "./AppReleaseNotice";
+ 
+ interface AppConnectionProps {
++  picture?: boolean;
+   onConnected?: () => void;
+ }
+ 
+@@ -25,8 +26,8 @@ interface ConnectionAttempt {
+   cancel?: () => void;
+ }
+ 
+-export function AppConnectionButton({ onConnected }: AppConnectionProps) {
+-  const { t, vis } = useCopy();
++export function AppConnectionButton({ onConnected, picture }: AppConnectionProps) {
++  const { t, vis, lang } = useCopy();
+   const [state, setState] = useState<"idle" | "waking" | "busy" | "approval" | "approving" | "ready" | "unavailable" | "incompatible">("idle");
+   const wakeURL = androidAppIntent("piik://app");
+   const [helpOpen, setHelpOpen] = useState(false);
+@@ -222,6 +223,10 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
+   const update = state === "ready" ? release : null;
+   const availableUpdate = update?.kind === "update-available" || update?.kind === "major-update";
+   const title = availableUpdate ? t("client.connect.update", { current: build!.version, version: update.version }) : label;
++  const caption = state === "ready" ? (lang === "zh" ? "App 已连接" : "App connected")
++    : state === "approval" ? (lang === "zh" ? "授权连接" : "Approve")
++    : busy ? (lang === "zh" ? "正在连接" : "Connecting")
++    : failed ? (lang === "zh" ? "连接帮助" : "Connection help") : t("client.connect.action");
+   return <><Tooltip kind={availableUpdate ? "update-available" : state === "ready" ? "hint-app-ready" : state === "unavailable" ? "signal-failed" : state === "incompatible" ? "warning" : "hint-client-site"}
+     text={vis ? undefined : state === "idle" ? t("client.connect.hint") : title} disabled={helpOpen}
+     autoOpen={automaticHint} place="below" align="end">
+@@ -237,7 +242,7 @@ export function AppConnectionButton({ onConnected }: AppConnectionProps) {
+       }} disabled={busy && !passiveDiscovery}>
+       <Glyph name={availableUpdate ? "arrowUp" : state === "ready" ? "check" : busy ? "loader" : state === "unavailable" || state === "incompatible" ? "alert" : "window"}
+         size={16} className={busy ? "lr-spin" : undefined} />
+-      {vis ? null : <span className="lr-cap">App</span>}
++      {vis ? null : <span className="lr-cap">{picture ? caption : "App"}</span>}
+     </button>
+   </Tooltip>
+     <div ref={help} id={helpId} popover="auto" role="dialog" aria-label={t("client.connect.action")} aria-describedby={`${helpId}-message`}
+diff --git a/src/client/components/living/HostRemoteControl.tsx b/src/client/components/living/HostRemoteControl.tsx
+index 721ced3..cf60191 100644
+--- a/src/client/components/living/HostRemoteControl.tsx
++++ b/src/client/components/living/HostRemoteControl.tsx
+@@ -14,10 +14,11 @@ import { RemoteShortcutSelect } from "./RemoteShortcutSelect";
+ import "./remote-control.css";
+ 
+ // Form drafts stay here; the App snapshot owns applied authorization.
+-export function HostRemoteControl({ mode, platform, requests, disabled, onPolicy, onDecide, onShortcut, gamepad, simultaneous, onSimultaneous }: {
++export function HostRemoteControl({ picture, mode, platform, requests, disabled, onPolicy, onDecide, onShortcut, gamepad, simultaneous, onSimultaneous }: {
++  picture?: boolean;
+   mode: RemoteControlMode;
+   platform: RemoteInputPlatform;
+-  requests: (RemoteControlRequest & { name: string })[];
++  requests: (RemoteControlRequest & { name: string; unidentified?: boolean })[];
+   disabled?: boolean;
+   onPolicy: (mode: RemoteControlMode, password?: string) => Promise<void>;
+   onDecide: (id: string, allow: boolean) => Promise<void>;
+@@ -95,6 +96,11 @@ export function HostRemoteControl({ mode, platform, requests, disabled, onPolicy
+       }
+     });
+   };
++  const firstRequest = requests.find(request => request.state === "pending");
++  const summary = firstRequest
++    ? (lang === "zh" ? `${firstRequest.name} 申请控制` : `${firstRequest.name} requests control`)
++    : controller ? `${controller.name} · ${t(controller.state === "suspended" ? "remote.hostFocus" : "remote.controlling")}`
++    : mode !== "off" ? t(`remote.mode.${mode}`) : (lang === "zh" ? "尚未开启" : "Off");
+   return <>
+     <span className="lr-remote-trigger">
+       <Btn id={`${id}-trigger`} icon="mouse" cap="remote.title"
+@@ -104,6 +110,14 @@ export function HostRemoteControl({ mode, platform, requests, disabled, onPolicy
+         onClick={detached ? () => surfaceDocument?.defaultView?.focus() : undefined} />
+       {pending > 0 && <span className="lr-remote-count" role="status" aria-label={`${t("remote.requests")}: ${pending}`}>{pending}</span>}
+     </span>
++    {picture && <>
++      <span role="status" className="sky-remote-status" data-pending={Boolean(pending)} title={summary}>{summary}</span>
++      {mode !== "off" && <button type="button" className="lr-btn is-compact sky-remote-end"
++        disabled={pendingActions.has("policy")} onClick={() => void applyPolicy("off")}>
++        {lang === "zh" ? "关闭远控" : "Turn off"}
++      </button>}
++      {failedId === "policy" && !open && <span role="alert">{t("remote.decisionFailed")}</span>}
++    </>}
+     {createPortal(<FloatingPanel id={id} trigger={`${id}-trigger`} title={t("remote.title")} icon="mouse" compact anchorOnOpen detachable
+       className="lr-remote-panel" onOpenChange={(opened, owner) => {
+         setOpen(opened);
+@@ -147,7 +161,7 @@ export function HostRemoteControl({ mode, platform, requests, disabled, onPolicy
+           {[...requests].sort((a, b) => Number(a.state === "pending") - Number(b.state === "pending")).map(request =>
+             <RemoteControlRequestCard key={request.id} name={request.name} peerId={request.peerId}
+               state={request.state} failed={failedId === request.id}
+-              decisionDisabled={busy || disabled} stopDisabled={pendingActions.has(`stop:${request.id}`)}
++              decisionDisabled={busy || disabled || request.unidentified} stopDisabled={pendingActions.has(`stop:${request.id}`)}
+               onAllow={() => void perform(request.id, () => onDecide(request.id, true))}
+               onDecline={() => void perform(`stop:${request.id}`, () => onDecide(request.id, false))}
+               onStop={() => void perform(`stop:${request.id}`, () => onDecide(request.id, false))} />)}
+diff --git a/src/client/components/living/RemoteControl.tsx b/src/client/components/living/RemoteControl.tsx
+index 7677933..6401778 100644
+--- a/src/client/components/living/RemoteControl.tsx
++++ b/src/client/components/living/RemoteControl.tsx
+@@ -24,7 +24,8 @@ function hasTouchInput() {
+ 
+ // The video keeps its existing media owner. This temporary surface handles
+ // input only while its current routed endpoint holds a local App grant.
+-export function RemoteControl({ channel, videoRef, available, pictureFit, pictureRotation = 0, touchMode = "direct", readStickPositions, onStickPositionChange }: {
++export function RemoteControl({ pictureToolbar, channel, videoRef, available, pictureFit, pictureRotation = 0, touchMode = "direct", readStickPositions, onStickPositionChange }: {
++  pictureToolbar?: HTMLElement | null;
+   channel: InputTransport | null; videoRef: RefObject<HTMLVideoElement | null>;
+   available: boolean;
+   pictureFit?: VideoFit;
+@@ -33,7 +34,7 @@ export function RemoteControl({ channel, videoRef, available, pictureFit, pictur
+   onStickPositionChange?(side: "left" | "right", position: { x: number; y: number }): void;
+   touchMode?: RoomPreferences["remoteTouchMode"];
+ }) {
+-  const { t, vis } = useCopy();
++  const { t, vis, lang } = useCopy();
+   const [state, setState] = useState<RemoteInputState | null>(null);
+   const [interrupted, setInterrupted] = useState(false);
+   const [locked, setLocked] = useState(false);
+@@ -246,7 +247,15 @@ export function RemoteControl({ channel, videoRef, available, pictureFit, pictur
+ 
+   const endedNotice = interrupted && <Pill icon="mouse" label={t("remote.ended")} comic="hint-remote-stop"
+     onDismiss={() => setInterrupted(false)} />;
+-  if (!channel || channel.readyState !== "open" || !state || state.mode === "off") return endedNotice;
++  if (!channel || channel.readyState !== "open" || !state || state.mode === "off") {
++    if (!pictureToolbar) return endedNotice;
++    return <>{endedNotice}{createPortal(<>
++      <Glyph name="mouse" size={16} />
++      <span role="status" className="sky-remote-status">
++        {lang === "zh" ? "仅观看 · 当前画面未开放远控" : "View only · Remote control is unavailable"}
++      </span>
++    </>, pictureToolbar)}</>;
++  }
+   const point = (clientX: number, clientY: number) => {
+     const video = videoRef.current;
+     return video ? picturePoint(video, clientX, clientY) : null;
+@@ -272,6 +281,17 @@ export function RemoteControl({ channel, videoRef, available, pictureFit, pictur
+     : undefined;
+   const parent = videoRef.current?.parentElement;
+   return <>
++    {pictureToolbar && createPortal(<>
++      <button type="button" className={`lr-btn is-compact ${holding ? "sky-remote-end" : "is-primary"}`}
++        disabled={!holding && (!canControl || state.state === "unavailable")} onClick={requestControl}>
++        <Glyph name={holding ? "x" : "mouse"} size={16} />{t(buttonTitle)}
++      </button>
++      <span className="sky-remote-status" role="status">
++        {feedback ? t(feedback) : controlled ? t("remote.controlling")
++          : presentation === "external" ? t("remote.inlineRequired") : !canControl ? t("remote.playbackRequired")
++          : state.state === "unavailable" ? t("remote.unavailable") : t(`remote.mode.${state.mode}`)}
++      </span>
++    </>, pictureToolbar)}
+     <span className="lr-remote-controls" role="group" aria-label={t("remote.title")}>
+       {endedNotice}
+       <span className="lr-remote-viewer-control">
+diff --git a/src/client/locales/en.ts b/src/client/locales/en.ts
+index bec49c7..a94171d 100644
+--- a/src/client/locales/en.ts
++++ b/src/client/locales/en.ts
+@@ -17,10 +17,10 @@ export const en: Record<CopyKey, string> = {
+   "host.topology.idle": "In the room. No active media routes.",
+   "remote.textShared": "Text sending is available with one controller.",
+   "remote.participant.control": "Participating in remote control",
+-  "remote.gamepadHelp": "Use the first connected standard controller as a separate controller on the Host. Keep this page focused.",
++  "remote.gamepadHelp": "Use the first connected standard controller as a separate controller on the presenter's computer. Keep this page focused.",
+   "remote.gamepadHostHelp": "Each player can use their own controller.",
+   "remote.gamepadSetup": "Gamepad setup",
+-  "remote.reason.gamepad": "The virtual gamepad is unavailable. Check the Host's gamepad setup and free controller slots.",
++  "remote.reason.gamepad": "The virtual gamepad is unavailable. Check the presenter's gamepad setup and free controller slots.",
+   "remote.keyboard": "Remote keyboard",
+   "remote.inputTools": "Input tools",
+   "remote.keyboardRequiresControl": "Take control to use the remote keyboard",
+@@ -111,7 +111,7 @@ export const en: Record<CopyKey, string> = {
+   "remote.connecting": "Connecting control",
+   "remote.reason.password": "Incorrect control password",
+   "remote.reason.retry": "Please wait a moment and try again",
+-  "remote.reason.busy": "Control is occupied. Ask the Host to switch control",
++  "remote.reason.busy": "Control is occupied. Ask the presenter to switch control",
+   "remote.simultaneous": "Allow simultaneous control",
+   "remote.simultaneousHelp": "Approved Viewers can control together. Keyboard and mouse input is shared. Changing this setting ends current control grants and requests.",
+   "remote.request": "Request control",
+@@ -131,7 +131,7 @@ export const en: Record<CopyKey, string> = {
+   "remote.releaseMouse": "Release mouse",
+   "remote.unlockMouse": "Press Esc to release the mouse. Control stays allowed.",
+   "remote.lockFailed": "Could not capture the mouse. Click again.",
+-  "remote.pending": "Waiting for the Host to approve",
++  "remote.pending": "Waiting for the presenter to approve",
+   "remote.failed": "Remote control is unavailable. Request again.",
+   "remote.ended": "Remote control ended",
+   "remote.inputFailed": "The last input could not be applied. Try again.",
+@@ -142,7 +142,7 @@ export const en: Record<CopyKey, string> = {
+   "remote.consent": "Allowing control gives this Viewer access to this computer's mouse and keyboard.",
+   "remote.waiting": "Requesting control",
+   "remote.shortcut": "Stop immediately on this computer:",
+-  "remote.hostStopKey": "Host stop shortcut",
++  "remote.hostStopKey": "Presenter stop shortcut",
+   "remote.hostStopKeyHelp": "Stops control from any app on this computer. Saved for this site.",
+   "remote.releaseKey": "Exit control shortcut",
+   "remote.releaseKeyHelp": "Ends your control from this page or its detached keyboard. Saved in this browser.",
+diff --git a/src/client/locales/zh.ts b/src/client/locales/zh.ts
+index 3d01cab..58cd846 100644
+--- a/src/client/locales/zh.ts
++++ b/src/client/locales/zh.ts
+@@ -17,10 +17,10 @@ export const zh = {
+   "host.topology.idle": "已在房间，暂无媒体线路。",
+   "remote.textShared": "仅一人控制时可发送文字。",
+   "remote.participant.control": "正在参与远程控制",
+-  "remote.gamepadHelp": "使用本页第一个已连接的标准手柄，在房主电脑上独立操作。请保持本页在前台。",
++  "remote.gamepadHelp": "使用本页第一个已连接的标准手柄，在共享者电脑上独立操作。请保持本页在前台。",
+   "remote.gamepadHostHelp": "每位玩家可使用自己的手柄。",
+   "remote.gamepadSetup": "手柄设置",
+-  "remote.reason.gamepad": "虚拟手柄不可用，请检查房主的手柄设置及空闲手柄位。",
++  "remote.reason.gamepad": "虚拟手柄不可用，请检查共享者的手柄设置及空闲手柄位。",
+   "remote.keyboard": "远程键盘",
+   "remote.inputTools": "输入工具",
+   "remote.keyboardRequiresControl": "取得控制权后可使用远程键盘",
+@@ -111,7 +111,7 @@ export const zh = {
+   "remote.connecting": "正在取得控制权",
+   "remote.reason.password": "控制密码不正确",
+   "remote.reason.retry": "请稍等片刻后重试",
+-  "remote.reason.busy": "控制正被占用，请联系房主切换控制",
++  "remote.reason.busy": "控制正被占用，请联系共享者切换控制",
+   "remote.simultaneous": "允许多人同时控制",
+   "remote.simultaneousHelp": "已获授权的观众可一起控制，共用键盘和鼠标。更改此设置会结束当前控制授权和请求。",
+   "remote.request": "请求控制",
+@@ -131,7 +131,7 @@ export const zh = {
+   "remote.releaseMouse": "释放鼠标",
+   "remote.unlockMouse": "按 Esc 释放鼠标，控制权限仍然保留",
+   "remote.lockFailed": "未能锁定鼠标，请再次点击",
+-  "remote.pending": "等待房主允许",
++  "remote.pending": "等待共享者允许",
+   "remote.failed": "远程控制不可用，请重新请求",
+   "remote.ended": "远程控制已结束",
+   "remote.inputFailed": "刚才的操作未执行，请重试。",
+@@ -142,7 +142,7 @@ export const zh = {
+   "remote.consent": "允许后，对方可以操作这台电脑的鼠标和键盘。",
+   "remote.waiting": "请求控制",
+   "remote.shortcut": "本机立即结束控制：",
+-  "remote.hostStopKey": "房主停止快捷键",
++  "remote.hostStopKey": "共享者停止快捷键",
+   "remote.hostStopKeyHelp": "在本机任何应用中按下即可停止控制，设置保存在当前站点。",
+   "remote.releaseKey": "退出控制快捷键",
+   "remote.releaseKeyHelp": "在当前页面或独立键盘窗口中退出控制，由当前浏览器保存。",
+diff --git a/src/client/pages/HostPage.tsx b/src/client/pages/HostPage.tsx
+index e7d342b..2cbfc9d 100644
+--- a/src/client/pages/HostPage.tsx
++++ b/src/client/pages/HostPage.tsx
+@@ -201,6 +201,7 @@ import {
+   type NativeCapturePath,
+ } from "../native/capture-selection";
+ import { nativeRelayCapacity, type NativeCaptureTarget, type RemoteControlState } from "../native/wire";
++import { AppConnectionButton } from "../components/living/AppConnectionButton";
+ import { HostRemoteControl } from "../components/living/HostRemoteControl";
+ import { InputRoute } from "../remote-control/input-route";
+ import {
+@@ -4037,8 +4038,48 @@ export function HostPage({
+     if (intent && activeGenerationRef.current !== null) window.location.assign(intent);
+   }
+ 
++  const remoteControls = nativeActive && remoteControlState && <HostRemoteControl key={nativeShareGenerationRef.current} picture={Boolean(pictureRoom)}
++    mode={remoteControlState.mode}
++    platform={remoteControlState.platform}
++    gamepad={remoteControlState.gamepad}
++    simultaneous={remoteControlState.simultaneous}
++    onSimultaneous={remoteControlState.simultaneous !== undefined ? async enabled => {
++      const client = nativeConnection.current;
++      const shareId = nativeShareGenerationRef.current;
++      if (!client || !shareId) throw new Error("Native share is unavailable");
++      await client.setRemoteControlSimultaneous(shareId, enabled);
++    } : undefined}
++    onShortcut={nativeConnection.current?.health.nativeMedia.remoteStopShortcut ? remoteStopShortcut : undefined}
++    disabled={sharingPaused || switchingSource}
++    requests={remoteControlState.requests.map(request => {
++      const viewer = viewers.find(viewer => viewer.peerId === request.peerId);
++      return { ...request, name: viewer?.label ?? t("common.name.viewerDefault"), unidentified: Boolean(pictureRoom && !viewer) };
++    })}
++    onPolicy={async (mode, password) => {
++      const client = nativeConnection.current;
++      const shareId = nativeShareGenerationRef.current;
++      if (!client || !shareId) throw new Error("Native share is unavailable");
++      await client.setRemoteControlPolicy(shareId, mode, password);
++    }}
++    onDecide={async (id, allow) => {
++      const client = nativeConnection.current;
++      const shareId = nativeShareGenerationRef.current;
++      if (!client || !shareId) throw new Error("Native share is unavailable");
++      await client.setRemoteControl(shareId, id, allow);
++    }} />;
++  const remoteHint = nativeActive
++    ? (lang === "zh" ? "当前来源未提供远控，请检查 App 版本及权限" : "Check App version and permissions for this source")
++    : phase === "live"
++      ? (lang === "zh" ? "仅观看 · 切换到 App 窗口或屏幕可开启远控" : "View only · Switch to an App window or screen")
++      : (lang === "zh" ? "远程控制 · 连接后用 App 共享窗口或屏幕" : "Remote control · Share a window or screen in the App");
+   return (
+     <div className="lr-app">
++      {pictureRoom && <div className="sky-remote-bar" role="group" aria-label={t("remote.title")}>
++        <AppConnectionButton picture onConnected={() => {
++          if (nativeSourceRequestRef.current) void openCaptureSourcePicker();
++        }} />
++        {remoteControls || <span className="sky-remote-status" role="status">{remoteHint}</span>}
++      </div>}
+       {!pictureRoom && <AppHeader
+         roomControl={delegatedSharing && room && <PresenterControl state={presenter} setMode={mode => signalRef.current?.send({type:"stage-action", action:"mode", value:mode})} members={participantPresence}
+               assign={peerId => signalRef.current?.send({ type: "assign-presenter", peerId })} />}
+@@ -4252,34 +4293,7 @@ export function HostPage({
+                 onClick={() => void switchSource()}
+               />
+             </> : null}
+-            remote={nativeActive && remoteControlState && <HostRemoteControl
+-              mode={remoteControlState.mode}
+-              platform={remoteControlState.platform}
+-              gamepad={remoteControlState.gamepad}
+-              simultaneous={remoteControlState.simultaneous}
+-              onSimultaneous={remoteControlState.simultaneous !== undefined ? async enabled => {
+-                const client = nativeConnection.current;
+-                const shareId = nativeShareGenerationRef.current;
+-                if (!client || !shareId) throw new Error("Native share is unavailable");
+-                await client.setRemoteControlSimultaneous(shareId, enabled);
+-              } : undefined}
+-              onShortcut={nativeConnection.current?.health.nativeMedia.remoteStopShortcut ? remoteStopShortcut : undefined}
+-              disabled={sharingPaused || switchingSource}
+-              requests={remoteControlState.requests.map(request => {
+-                return { ...request, name: viewers.find(viewer => viewer.peerId === request.peerId)?.label ?? t("common.name.viewerDefault") };
+-              })}
+-              onPolicy={async (mode, password) => {
+-                const client = nativeConnection.current;
+-                const shareId = nativeShareGenerationRef.current;
+-                if (!client || !shareId) throw new Error("Native share is unavailable");
+-                await client.setRemoteControlPolicy(shareId, mode, password);
+-              }}
+-              onDecide={async (id, allow) => {
+-                const client = nativeConnection.current;
+-                const shareId = nativeShareGenerationRef.current;
+-                if (!client || !shareId) throw new Error("Native share is unavailable");
+-                await client.setRemoteControl(shareId, id, allow);
+-              }} />}
++            remote={!pictureRoom && remoteControls}
+             settings={<Btn
+               icon="sliders"
+               busy={changingQuality}
+diff --git a/src/client/pages/ViewerPage.tsx b/src/client/pages/ViewerPage.tsx
+index 516b24e..8bd5da5 100644
+--- a/src/client/pages/ViewerPage.tsx
++++ b/src/client/pages/ViewerPage.tsx
+@@ -297,6 +297,7 @@ export function ViewerPage({
+   const [pictureFit, setPictureFit] = useState<VideoFit>(() => readRoomPreferences().pictureFit);
+   const [pictureRotation, setPictureRotation] = useState(() => readRoomPreferences().pictureRotation);
+   const [remoteTouchMode, setRemoteTouchMode] = useState(() => readRoomPreferences().remoteTouchMode);
++  const [pictureToolbar, setPictureToolbar] = useState<HTMLDivElement | null>(null);
+   const [routeOptions, setRouteOptions] = useState<{ sfu: boolean; sfuOnly: boolean } | null>(null);
+   const [routePreference, setRoutePreference] = useState<ViewerRoutePreference>("auto");
+   const [routePreferencePending, setRoutePreferencePending] = useState(false);
+@@ -2308,6 +2309,7 @@ export function ViewerPage({
+ 
+   return (
+     <div className="lr-app">
++      {pictureOnly && <div className="sky-remote-bar" ref={setPictureToolbar} />}
+       {!pictureOnly && <AppHeader
+         roomControl={delegatedSharing && <PresenterControl state={presenter} members={participantPresence ?? []} />}
+         led={
+@@ -2373,7 +2375,7 @@ export function ViewerPage({
+             <PlaybackControls audible={pictureAudible}
+               overlayAction={<RoomChatToggle session={interactionSession} />}
+               overlaySettings={interactionSession && <RoomChatOverlaySettings session={interactionSession} />}
+-              remoteActions={<RemoteControl channel={inputRoute.current} videoRef={videoRef}
++              remoteActions={<RemoteControl pictureToolbar={pictureToolbar} channel={inputRoute.current} videoRef={videoRef}
+                   pictureFit={pictureFit} pictureRotation={pictureRotation} touchMode={remoteTouchMode}
+                   readStickPositions={readStickPositions} onStickPositionChange={(side, position) => {
+                     saveRoomPreferences({ stickPositions: { ...readStickPositions(), [side]: position } });
+diff --git a/src/client/picture-remote.css b/src/client/picture-remote.css
+new file mode 100644
+index 0000000..493ad48
+--- /dev/null
++++ b/src/client/picture-remote.css
+@@ -0,0 +1,33 @@
++.sky-remote-bar {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px 10px;
++  padding: 6px 10px;
++  color: var(--ink);
++  background: var(--paper-translucent);
++  border-bottom: 1px solid var(--line);
++  font: 500 13px/1.45 var(--font);
++}
++.sky-remote-bar:empty { display: none; }
++.sky-remote-bar .lr-btn { min-height: 32px; font: inherit; white-space: nowrap; }
++.sky-remote-bar .lr-cap { display: inline; }
++.sky-remote-bar .lr-remote-trigger .lr-btn { padding: 5px 10px; }
++.sky-remote-bar .sky-remote-end { color: var(--danger-ink); }
++.sky-remote-status {
++  flex: 1 1 104px;
++  min-width: 0;
++  overflow-wrap: anywhere;
++  color: var(--muted);
++}
++.sky-remote-status[data-pending=true] { color: var(--sky-gold); font-weight: 700; }
++
++@media (max-height: 320px), (max-width: 420px) {
++  .sky-remote-bar { gap: 4px 6px; padding: 4px 6px; font-size: 12px; }
++  .sky-remote-bar .lr-btn, .sky-remote-bar .lr-remote-trigger .lr-btn {
++    min-height: 32px;
++    height: 32px;
++    padding: 4px 8px;
++  }
++  .sky-remote-status { flex-basis: 76px; }
++}
+diff --git a/src/client/synctv-picture.tsx b/src/client/synctv-picture.tsx
+new file mode 100644
+index 0000000..60a4629
+--- /dev/null
++++ b/src/client/synctv-picture.tsx
+@@ -0,0 +1,45 @@
++import { useEffect, useState, useSyncExternalStore } from "react";
++import { createRoot } from "react-dom/client";
++import { HostPage } from "./pages/HostPage";
++import { ViewerPage } from "./pages/ViewerPage";
++import "./picture-remote.css";
++import { isClientActivated, watchClientActivation } from "./lib/session";
++import { applyTheme, currentTheme, initTheme } from "./ui/theme";
++import { applyLaunchCopy } from "./ui/copy";
++import "./styles.css";
++import "./observatory.css";
++
++const grant = new URLSearchParams(location.hash.slice(1));
++const initialTheme = grant.get("theme") === "dark" ? "dark" : "light";
++initTheme(initialTheme);
++document.documentElement.style.colorScheme = initialTheme;
++history.replaceState(null, "", location.pathname);
++applyLaunchCopy({ lang: grant.get("lang") === "zh" ? "zh" : "en" }, false);
++const roomId = grant.get("room") || "";
++const ticket = grant.get("ticket") || "";
++const host = grant.get("role") === "host";
++const pictureRoom = {roomId, hostToken: ticket, canonicalUrl: location.origin,
++  inviteUrl: null, codeEntryPolicy: "private" as const};
++
++function Picture() {
++  const native = useSyncExternalStore(watchClientActivation, isClientActivated);
++  const [audible, setAudible] = useState(grant.get("main") === "true");
++  useEffect(() => {
++    const update = (event: MessageEvent) => {
++      if (event.source !== parent || event.origin !== location.origin) return;
++      const theme = event.data?.theme;
++      if ((theme === "dark" || theme === "light") && theme !== currentTheme()) {
++        applyTheme(theme);
++        document.documentElement.style.colorScheme = theme;
++      }
++      if (typeof event.data?.audible === "boolean") setAudible(event.data.audible);
++    };
++    window.addEventListener("message", update);
++    parent.postMessage({ pictureReady: roomId }, location.origin);
++    return () => window.removeEventListener("message", update);
++  }, []);
++  return host
++    ? <HostPage pictureRoom={pictureRoom} hostRoomSessionAvailable launchedByClient={native} sfuAvailable sfuOnly/>
++    : <ViewerPage pictureOnly pictureAudible={audible} roomId={roomId} viewerGrant={ticket} launchedByClient={native}/>;
++}
++if (parent !== window && ticket && roomId) createRoot(document.getElementById("root")!).render(<Picture/>);
+diff --git a/src/client/synctv-voice.ts b/src/client/synctv-voice.ts
+new file mode 100644
+index 0000000..06d849b
+--- /dev/null
++++ b/src/client/synctv-voice.ts
+@@ -0,0 +1,83 @@
++import { RoomVoiceSession } from "./room-voice/session";
++
++// Owned by RoomScreen, independent of the screen-sharing iframe and player.
++class PiikRoomVoice {
++  private active?: RoomVoiceSession;
++  private end?: () => void;
++  private gain = 1;
++  constructor(private changed: (connected: boolean, muted: boolean, count: number) => void) {}
++
++  join(room: string, ticket: string): Promise<void> {
++    this.leave();
++    return new Promise((resolve, reject) => {
++      const ws = new WebSocket(new URL("/piik/control", location.href.replace(/^http/, "ws")));
++      const session = this.active = new RoomVoiceSession(message => {
++        if (ws.readyState !== WebSocket.OPEN) return false;
++        ws.send(JSON.stringify(message));
++        return true;
++      }, { iceServers: [] });
++      let started = false, joined = false;
++      let last = "";
++      const finish = (reason = "语音连接已关闭") => {
++        if (this.active !== session) return;
++        clearTimeout(timeout);
++        this.active = this.end = undefined;
++        unsubscribe();
++        window.removeEventListener("pointerdown", resume);
++        window.removeEventListener("pagehide", leave);
++        session.close();
++        ws.close();
++        this.changed(false, false, 0);
++        if (!joined) reject(new Error(reason));
++      };
++      const timeout = window.setTimeout(() => finish("语音连接超时"), 13000);
++      const resume = () => session.resumeAudio();
++      const leave = () => finish();
++      window.addEventListener("pointerdown", resume);
++      window.addEventListener("pagehide", leave);
++      this.end = leave;
++      session.setListeningVolume(this.gain);
++      const unsubscribe = session.subscribe(() => {
++        const state = session.getSnapshot();
++        if (!joined && state.error) {
++          queueMicrotask(() => finish(state.error?.startsWith("microphone") ? "请检查麦克风及浏览器权限" : "语音连接失败"));
++          return;
++        }
++        if (!joined && state.microphone) {
++          joined = true;
++          clearTimeout(timeout);
++          resume();
++          resolve();
++        }
++        const count = state.room?.members.length ?? 0;
++        const key = String(state.microphone) + count;
++        if (joined && last !== key) {
++          last = key;
++          this.changed(true, !state.microphone, count);
++        }
++      });
++      ws.onopen = () => ws.send(JSON.stringify({ room, ticket, voice: true }));
++      ws.onclose = ws.onerror = leave;
++      ws.onmessage = event => {
++        if (this.active !== session) return;
++        const msg = JSON.parse(event.data);
++        if (msg.type === "ready") return session.authenticated(msg.peerId, "viewer");
++        if (msg.error) return finish(msg.error);
++        session.receive(msg);
++        if (!started && msg.type === "room-voice-state") {
++          started = true;
++          void session.startMicrophone();
++        }
++      };
++    });
++  }
++  leave() { this.end?.(); }
++  toggleMute() {
++    const s = this.active;
++    if (!s || s.getSnapshot().capturePending) return;
++    if (s.microphone) s.stopMicrophone();
++    else void s.startMicrophone();
++  }
++  volume(gain: number) { this.gain = gain; this.active?.setListeningVolume(gain); }
++}
++Object.assign(window, { PiikRoomVoice });
+diff --git a/vite.picture.config.ts b/vite.picture.config.ts
+new file mode 100644
+index 0000000..488c277
+--- /dev/null
++++ b/vite.picture.config.ts
+@@ -0,0 +1,6 @@
++import react from "@vitejs/plugin-react";
++import { defineConfig } from "vite";
++export default defineConfig({
++  plugins: [react()], base: "/piik/", publicDir: false,
++  build: { outDir: "build/picture", rollupOptions: { input: { picture: "picture.html", voice: "src/client/synctv-voice.ts" }, output: { entryFileNames: entry => entry.name === "voice" ? "voice.js" : "assets/[name]-[hash].js" } } },
++});

@@ -1,3 +1,5 @@
+**[星空共赏整合站源码与构建说明](planetarium/)** · 支持 B 站共看、多路共享、房间语音和远程控制。
+
 <p align="center"><img src="./docs/assets/brand-mark.svg" width="64" height="64" alt="Piik 吉祥物"></p>
 <h1 align="center">Piik</h1>
 <p align="center"><strong>来，看点<br>好康的。</strong><br>私密屏幕共享，邀请最多 20 位朋友观看。</p>
